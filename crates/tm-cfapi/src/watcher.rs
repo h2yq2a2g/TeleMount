@@ -142,18 +142,21 @@ pub async fn process_debounced_paths(
         ignore,
         echo,
         backend,
+        None,
         &ephemeral_pins,
         None,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_debounced_paths_with_context(
     sync_root: &Path,
     paths: &[PathBuf],
     ignore: &IgnoreMatcher,
     echo: &EchoSuppressor,
     backend: &dyn CfBackendPort,
+    backend_arc: Option<Arc<dyn CfBackendPort>>,
     pin_states: &Arc<Mutex<HashMap<NodeId, bool>>>,
     read_cache: Option<&Arc<ReadAheadCache>>,
 ) {
@@ -192,11 +195,12 @@ pub(crate) async fn process_debounced_paths_with_context(
                 read_cache,
                 pin_states,
                 backend,
+                backend_arc.clone(),
             )
             .await;
         }
         #[cfg(not(windows))]
-        let _ = (pin_states, read_cache);
+        let _ = (pin_states, read_cache, &backend_arc);
 
         if is_in_sync_placeholder(&abs) {
             continue;
@@ -464,6 +468,7 @@ impl SyncRootWatcher {
                             &ig,
                             &ec,
                             bk.as_ref(),
+                            Some(Arc::clone(&bk)),
                             &ps,
                             rc.as_ref(),
                         )
@@ -512,6 +517,7 @@ impl SyncRootWatcher {
                                     &ig,
                                     &ec,
                                     bk.as_ref(),
+                                    Some(Arc::clone(&bk)),
                                     &ps,
                                     rc.as_ref(),
                                 )

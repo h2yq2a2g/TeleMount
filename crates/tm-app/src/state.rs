@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tm_cfapi::{
-    RemoteNodeEntry, SyncRootConfig, SyncRootHandle, TELEMOUNT_DISPLAY_NAME,
-    TELEMOUNT_SYNC_ROOT_ID, register_explorer_sidebar, register_sync_root,
-    register_sync_root_manager, unregister_explorer_sidebar, unregister_sync_root,
-    unregister_sync_root_manager, validate_ntfs_path,
+    RemoteNodeEntry, SyncRootConfig, SyncRootHandle, TELEMOUNT_SYNC_ROOT_ID, register_sync_root,
+    unregister_explorer_sidebar, unregister_sync_root, unregister_sync_root_manager,
+    validate_ntfs_path,
 };
 use tm_core::{
     AccountId, AccountRecord, AccountRole, BootstrapPointer, ConflictId, Language, LocalConfig,
@@ -618,16 +617,10 @@ impl AppState {
                 .with_local_sync_slot(Arc::clone(&local_sync_slot)),
         );
         let cf_cfg = SyncRootConfig::new(sync_root.clone())
+            .with_provider_version(env!("CARGO_PKG_VERSION"))
             .with_cache_limit_bytes(cfg.cache_limit_bytes)
             .with_read_ahead_bytes(vault_settings.read_ahead_bytes);
         let cf_handle = match register_sync_root(&cf_cfg).and_then(|()| {
-            let _ = register_sync_root_manager(
-                TELEMOUNT_SYNC_ROOT_ID,
-                TELEMOUNT_DISPLAY_NAME,
-                &sync_root,
-                None,
-            );
-            let _ = register_explorer_sidebar(&sync_root, None);
             let port_dyn: Arc<dyn tm_cfapi::CfBackendPort> = cf_port.clone();
             SyncRootHandle::connect(&cf_cfg, port_dyn, rt_handle.clone())
         }) {

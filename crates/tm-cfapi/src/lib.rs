@@ -41,13 +41,14 @@ pub use readahead::{
 };
 pub use sidebar::{
     TELEMOUNT_CLSID, TELEMOUNT_DISPLAY_NAME, TELEMOUNT_SYNC_ROOT_ID, format_provider_guid,
-    is_explorer_sidebar_registered, is_sync_root_manager_registered, register_explorer_sidebar,
-    register_sync_root_manager, sync_root_manager_provider_id, sync_root_manager_subkey,
-    unregister_explorer_sidebar, unregister_sync_root_manager,
+    format_winrt_icon_spec, format_winrt_sync_root_id, is_explorer_sidebar_registered,
+    is_sync_root_manager_registered, register_explorer_sidebar, register_sync_root_manager,
+    strip_extended_win32_prefix, sync_root_manager_provider_id, sync_root_manager_subkey,
+    unregister_explorer_sidebar, unregister_sync_root_manager, winrt_sync_root_id,
 };
 pub use sync_root::{
     DirtyLocalEntry, SyncRootConfig, SyncRootHandle, TELEMOUNT_PROVIDER_ID, register_sync_root,
-    scan_dirty_local_entries_at, unregister_sync_root,
+    scan_dirty_local_entries_at, unregister_sync_root, unregister_sync_root_for_provider,
 };
 pub use watcher::{SyncRootWatcher, is_in_sync_placeholder, normalize_sync_root_rel_path};
 

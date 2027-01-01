@@ -15,6 +15,13 @@ uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Cryptography",
+    "Storage",
+    "Storage_Provider",
+    "Storage_Search",
+    "Storage_Streams",
     "Win32_Security_Authorization",
     "Win32_System_CorrelationVector",
     "Win32_System_Threading",

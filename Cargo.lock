@@ -5000,7 +5000,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tm-app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "futures",
  "serde",
@@ -5027,7 +5027,7 @@ dependencies = [
 
 [[package]]
 name = "tm-cfapi"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "notify",
  "notify-debouncer-mini",
@@ -5040,7 +5040,7 @@ dependencies = [
 
 [[package]]
 name = "tm-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "globset",
  "serde",
@@ -5051,7 +5051,7 @@ dependencies = [
 
 [[package]]
 name = "tm-crypto"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5065,7 +5065,7 @@ dependencies = [
 
 [[package]]
 name = "tm-db"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "postcard",
  "rusqlite",
@@ -5078,7 +5078,7 @@ dependencies = [
 
 [[package]]
 name = "tm-engine"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "blake3",
  "postcard",
@@ -5093,7 +5093,7 @@ dependencies = [
 
 [[package]]
 name = "tm-localsync"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "notify",
  "notify-debouncer-mini",
@@ -5104,7 +5104,7 @@ dependencies = [
 
 [[package]]
 name = "tm-tg"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bytes",
  "critical-section",

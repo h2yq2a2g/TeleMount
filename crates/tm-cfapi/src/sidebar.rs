@@ -8,8 +8,94 @@ use tm_core::Result;
 pub const TELEMOUNT_CLSID: &str = "{8B9E6D40-2F7A-4C1B-9A3E-7D5F2C1B8E01}";
 /// Default label shown in the Windows Explorer sidebar.
 pub const TELEMOUNT_DISPLAY_NAME: &str = "TeleMount";
-/// Default `HKCU\...\Explorer\SyncRootManager` subkey name for TeleMount's default provider GUID.
+/// Default `HKCU\...\Explorer\SyncRootManager` subkey name for TeleMount's default provider GUID
+/// (kept for cleaning up legacy pre-WinRT `HKCU` registrations).
 pub const TELEMOUNT_SYNC_ROOT_ID: &str = "TeleMount!{51A2C9D0-4E8B-47B3-9F6A-2D1E0C8B7A02}";
+
+/// Cleans a Cloud Sync provider name for WinRT / registry IDs (trims whitespace and strips `!`).
+pub(crate) fn clean_provider_name(provider_name: &str) -> String {
+    let cleaned = provider_name.trim().replace('!', "");
+    if cleaned.is_empty() {
+        TELEMOUNT_DISPLAY_NAME.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Formats a canonical 3-part WinRT `StorageProviderSyncRootInfo::Id`:
+/// `<clean_provider_name>!<user_sid>!Default`.
+pub fn format_winrt_sync_root_id(provider_name: &str, user_sid: &str) -> String {
+    let clean_name = clean_provider_name(provider_name);
+    let clean_sid = user_sid.trim().replace('!', "");
+    let sid = if clean_sid.is_empty() {
+        "Default"
+    } else {
+        clean_sid.as_str()
+    };
+    format!("{clean_name}!{sid}!Default")
+}
+
+/// Builds the canonical WinRT `StorageProviderSyncRootManager` sync root ID for the current user:
+/// `<clean_provider_name>!<user_sid>!Default` (e.g. `TeleMount!S-1-5-21-...!Default`).
+pub fn winrt_sync_root_id(provider_name: &str) -> String {
+    #[cfg(windows)]
+    let sid = current_user_sid().unwrap_or_else(|| {
+        std::env::var("USERNAME").unwrap_or_else(|_| "Default".to_string())
+    });
+    #[cfg(not(windows))]
+    let sid = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "Default".to_string());
+    format_winrt_sync_root_id(provider_name, &sid)
+}
+
+/// Strips Windows extended-length prefixes (`\\?\UNC\`, `\\?\`) and normalizes separators to `\`
+/// so WinRT APIs such as `StorageFolder::GetFolderFromPathAsync` never fail with `0x800700A1`.
+pub fn strip_extended_win32_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let unified = raw.replace('/', "\\");
+    let stripped = if unified
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\\?\unc\"))
+    {
+        format!(r"\\{}", &unified[8..])
+    } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        unified
+    };
+    // Trim redundant trailing backslashes except for drive roots like `D:\`.
+    let bytes = stripped.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        stripped
+    } else {
+        let trimmed = stripped.trim_end_matches('\\');
+        if trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+        {
+            format!(r"{trimmed}\")
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+/// Formats `IconResource` cleanly for WinRT `StorageProviderSyncRootInfo::SetIconResource`:
+/// unquoted `<exe_path>,0` (matching Windows Explorer & OneDrive `SyncRootManager` format),
+/// or `%SystemRoot%\system32\imageres.dll,-1043` when no executable/icon path is available.
+pub fn format_winrt_icon_spec(icon_path: Option<&Path>, exe_path: Option<&Path>) -> String {
+    if let Some(p) = icon_path.or(exe_path) {
+        let raw = p.to_string_lossy();
+        let unquoted = raw.trim().trim_matches('"');
+        let clean = strip_extended_win32_prefix(Path::new(unquoted));
+        if !clean.is_empty() {
+            return format!("{clean},0");
+        }
+    }
+    r"%SystemRoot%\system32\imageres.dll,-1043".to_string()
+}
 
 /// Formats a 16-byte Windows GUID (little-endian Data1/Data2/Data3) as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
 pub fn format_provider_guid(b: [u8; 16]) -> String {
@@ -335,7 +421,7 @@ pub fn unregister_explorer_sidebar() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn notify_explorer_shell() {
+pub(crate) fn notify_explorer_shell() {
     use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -636,6 +722,82 @@ mod tests {
         assert_eq!(
             sync_root_manager_subkey(&id),
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\TeleMount!{51A2C9D0-4E8B-47B3-9F6A-2D1E0C8B7A02}"
+        );
+    }
+
+    #[test]
+    fn winrt_sync_root_id_formats_three_part_canonical_id() {
+        assert_eq!(
+            format_winrt_sync_root_id("TeleMount", "S-1-5-21-100-200-300-1001"),
+            "TeleMount!S-1-5-21-100-200-300-1001!Default"
+        );
+        assert_eq!(
+            format_winrt_sync_root_id("  ", "S-1-5-21-1"),
+            "TeleMount!S-1-5-21-1!Default"
+        );
+        assert_eq!(
+            format_winrt_sync_root_id("Tele!Mount", "S-1-5-21-1"),
+            "TeleMount!S-1-5-21-1!Default"
+        );
+        assert_eq!(
+            format_winrt_sync_root_id("ProbeProvider", ""),
+            "ProbeProvider!Default!Default"
+        );
+        let current = winrt_sync_root_id("TeleMount");
+        let parts: Vec<&str> = current.split('!').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "TeleMount");
+        assert!(!parts[1].is_empty());
+        assert_eq!(parts[2], "Default");
+    }
+
+    #[test]
+    fn strip_extended_win32_prefix_normalizes_verbatim_and_unc_paths() {
+        assert_eq!(
+            strip_extended_win32_prefix(Path::new(r"\\?\D:\AppData\TeleMount")),
+            r"D:\AppData\TeleMount"
+        );
+        assert_eq!(
+            strip_extended_win32_prefix(Path::new(r"\\?\D:\AppData\TeleMount\")),
+            r"D:\AppData\TeleMount"
+        );
+        assert_eq!(
+            strip_extended_win32_prefix(Path::new(r"\\?\D:\")),
+            r"D:\"
+        );
+        assert_eq!(
+            strip_extended_win32_prefix(Path::new(r"\\?\UNC\fileserver\share\TeleMount")),
+            r"\\fileserver\share\TeleMount"
+        );
+        assert_eq!(
+            strip_extended_win32_prefix(Path::new(r"\\?\unc\fileserver\share\TeleMount\")),
+            r"\\fileserver\share\TeleMount"
+        );
+        assert_eq!(
+            strip_extended_win32_prefix(Path::new("D:/AppData/TeleMount/")),
+            r"D:\AppData\TeleMount"
+        );
+    }
+
+    #[test]
+    fn winrt_icon_spec_uses_unquoted_path_and_strips_verbatim_prefix() {
+        assert_eq!(
+            format_winrt_icon_spec(
+                None,
+                Some(Path::new(r"C:\Program Files\TeleMount\telemount.exe")),
+            ),
+            r"C:\Program Files\TeleMount\telemount.exe,0"
+        );
+        assert_eq!(
+            format_winrt_icon_spec(
+                Some(Path::new(r#"\\?\C:\Users\Huy\AppData\Local\TeleMount\telemount.exe"#)),
+                None,
+            ),
+            r"C:\Users\Huy\AppData\Local\TeleMount\telemount.exe,0"
+        );
+        assert_eq!(
+            format_winrt_icon_spec(None, None),
+            r"%SystemRoot%\system32\imageres.dll,-1043"
         );
     }
 

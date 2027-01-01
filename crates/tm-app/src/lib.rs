@@ -243,6 +243,9 @@ pub fn run_uninstall_cleanup() {
     let boot_path = crate::bootstrap::default_bootstrap_path();
     if let Ok(Some(ptr)) = crate::bootstrap::load_bootstrap(&boot_path) {
         let _ = tm_cfapi::unregister_sync_root(&ptr.sync_root);
+    } else {
+        // Still remove TeleMount's WinRT HKLM SyncRootManager entry even if bootstrap.json is absent.
+        let _ = tm_cfapi::unregister_sync_root(Path::new(""));
     }
     let _ = tm_cfapi::unregister_sync_root_manager(tm_cfapi::TELEMOUNT_SYNC_ROOT_ID);
     let _ = tm_cfapi::unregister_explorer_sidebar();

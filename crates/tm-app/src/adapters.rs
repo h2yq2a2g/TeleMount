@@ -724,52 +724,10 @@ impl CfBackendPort for EngineCfPort {
 
     fn on_pin_state_changed(&self, node_id: NodeId, pinned: bool) -> BoxFuture<Result<()>> {
         let db = Arc::clone(self.db());
-        let sync_root = self.sync_root.clone();
-        let has_cf = self.cf_slot.is_some();
         Box::pin(async move {
-            db.set_node_pinned(node_id, pinned)?;
-            if pinned && has_cf {
-                // Hydrate pinned files in the background without holding `cf_slot`.
-                let mut rels = Vec::new();
-                if let Some(node) = db.get_node(node_id)? {
-                    if !node.is_dir {
-                        if let Ok(full) = db.get_node_path(node_id) {
-                            let rel = full.trim_start_matches('/').to_string();
-                            if !rel.is_empty() {
-                                rels.push(rel);
-                            }
-                        }
-                    } else {
-                        let mut stack = vec![node_id];
-                        while let Some(dir_id) = stack.pop() {
-                            if let Ok(children) = db.list_children(dir_id) {
-                                for child in children {
-                                    if child.is_dir {
-                                        stack.push(child.node_id);
-                                    } else if let Ok(full) = db.get_node_path(child.node_id) {
-                                        let rel = full.trim_start_matches('/').to_string();
-                                        if !rel.is_empty() {
-                                            rels.push(rel);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !rels.is_empty() {
-                    tokio::task::spawn_blocking(move || {
-                        for rel in rels {
-                            if let Err(err) =
-                                tm_cfapi::sync_root::hydrate_placeholder_at(&sync_root, &rel, 0, -1)
-                            {
-                                warn!(path = %rel, error = %err, "background pin hydration failed");
-                            }
-                        }
-                    });
-                }
-            }
-            Ok(())
+            // Hydration, echo suppression, and hydrated_bytes updates are owned by
+            // `tm_cfapi::sync_root::handle_pin_attributes_for_path`; persist pin metadata only.
+            db.set_node_pinned(node_id, pinned)
         })
     }
 

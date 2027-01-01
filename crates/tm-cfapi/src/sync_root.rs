@@ -78,6 +78,12 @@ impl SyncRootConfig {
         self
     }
 
+    /// Sets the provider version string reported to Windows Cloud Filter / WinRT SyncRootManager.
+    pub fn with_provider_version(mut self, version: impl Into<String>) -> Self {
+        self.provider_version = version.into();
+        self
+    }
+
     /// Resolves the effective prefetch byte window honoring `read_ahead_bytes` first.
     pub(crate) fn effective_read_ahead_bytes(&self) -> usize {
         if self.read_ahead_bytes != DEFAULT_READ_AHEAD_BYTES {
@@ -161,9 +167,36 @@ pub(crate) fn matches_cf_pattern(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-/// Registers `config.sync_root` with Windows Cloud Filter API after verifying NTFS volume backing.
+/// Returns `true` when `provider_name` refers to the default TeleMount production provider.
+pub(crate) fn is_default_telemount_provider(provider_name: &str) -> bool {
+    crate::sidebar::clean_provider_name(provider_name)
+        .eq_ignore_ascii_case(crate::sidebar::TELEMOUNT_DISPLAY_NAME)
+}
+
+/// Normalizes a Windows folder path for case-insensitive relocation comparisons.
+pub(crate) fn normalize_win_path_for_cmp(raw: &str) -> String {
+    crate::sidebar::strip_extended_win32_prefix(Path::new(raw)).to_lowercase()
+}
+
+/// Returns `true` when a raw WinRT/Win32 `HRESULT` means the requested sync root ID or path was not found
+/// (`ERROR_NOT_FOUND` `0x80070490`, `ERROR_FILE_NOT_FOUND` `0x80070002`, `ERROR_PATH_NOT_FOUND` `0x80070003`).
+pub(crate) fn is_winrt_not_found_hresult(hr: u32) -> bool {
+    matches!(hr, 0x8007_0490 | 0x8007_0002 | 0x8007_0003)
+}
+
+/// Returns `true` when a raw `CfUnregisterSyncRoot` `HRESULT` indicates the directory is already
+/// unregistered or not a Cloud Filter sync root (`ERROR_NOT_A_CLOUD_FILE` `0x80070178`,
+/// `ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT` `0x80070186`, `ERROR_NOT_FOUND` `0x80070490`,
+/// `ERROR_FILE_NOT_FOUND` `0x80070002`, `ERROR_PATH_NOT_FOUND` `0x80070003`).
+pub(crate) fn is_cf_not_sync_root_hresult(hr: u32) -> bool {
+    matches!(
+        hr,
+        0x8007_0178 | 0x8007_0186 | 0x8007_0490 | 0x8007_0002 | 0x8007_0003
+    )
+}
+
 #[cfg(windows)]
-pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
+fn cf_register_sync_root_raw(config: &SyncRootConfig) -> Result<()> {
     use windows::Win32::Storage::CloudFilters::{
         CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY,
         CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
@@ -177,12 +210,16 @@ pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
     };
     use windows::core::PCWSTR;
 
-    crate::drives::validate_ntfs_path(&config.sync_root)?;
-    std::fs::create_dir_all(to_extended_win32_path(&config.sync_root))?;
-
-    let root_w = to_wide_null(&config.sync_root.to_string_lossy());
-    let name_w = to_wide_null(&config.provider_name);
-    let ver_w = to_wide_null(&config.provider_version);
+    let plain_root = crate::sidebar::strip_extended_win32_prefix(&config.sync_root);
+    let root_w = to_wide_null(&plain_root);
+    let clean_name = crate::sidebar::clean_provider_name(&config.provider_name);
+    let name_w = to_wide_null(&clean_name);
+    let version = if config.provider_version.trim().is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        config.provider_version.trim()
+    };
+    let ver_w = to_wide_null(version);
     let sync_root_id = config.provider_id;
 
     let registration = CF_SYNC_REGISTRATION {
@@ -227,35 +264,288 @@ pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
             "CfRegisterSyncRoot('{}') failed: {e}",
             config.sync_root.display()
         ))
-    })?;
-
-    let srm_id =
-        crate::sidebar::sync_root_manager_provider_id(&config.provider_name, config.provider_id);
-    if let Err(err) = crate::sidebar::register_sync_root_manager(
-        &srm_id,
-        &config.provider_name,
-        &config.sync_root,
-        None,
-    ) {
-        tracing::warn!(error = %err, "SyncRootManager HKCU registration skipped");
-    }
-    Ok(())
+    })
 }
 
-/// Unregisters a previously registered Cloud Filter Sync Root and cleans up its `SyncRootManager` entry.
 #[cfg(windows)]
-pub fn unregister_sync_root(sync_root: &Path) -> Result<()> {
+fn cf_unregister_sync_root_idempotent(sync_root: &Path) -> Result<()> {
     use windows::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
     use windows::core::PCWSTR;
 
-    let _ = crate::sidebar::unregister_sync_root_manager(crate::sidebar::TELEMOUNT_SYNC_ROOT_ID);
-    let root_w = to_wide_null(&sync_root.to_string_lossy());
-    unsafe { CfUnregisterSyncRoot(PCWSTR::from_raw(root_w.as_ptr())) }.map_err(|e| {
-        TmError::SyncRoot(format!(
-            "CfUnregisterSyncRoot('{}') failed: {e}",
+    if sync_root.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let plain_root = crate::sidebar::strip_extended_win32_prefix(sync_root);
+    let root_w = to_wide_null(&plain_root);
+    match unsafe { CfUnregisterSyncRoot(PCWSTR::from_raw(root_w.as_ptr())) } {
+        Ok(()) => Ok(()),
+        Err(err) if is_cf_not_sync_root_hresult(err.code().0 as u32) => Ok(()),
+        Err(err) => Err(TmError::SyncRoot(format!(
+            "CfUnregisterSyncRoot('{}') failed: {err}",
             sync_root.display()
-        ))
-    })
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn try_register_sync_root_winrt(config: &SyncRootConfig) -> std::result::Result<(), String> {
+    use windows::Security::Cryptography::CryptographicBuffer;
+    use windows::Storage::Provider::{
+        StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
+        StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
+        StorageProviderPopulationPolicy, StorageProviderProtectionMode,
+        StorageProviderSyncRootInfo, StorageProviderSyncRootManager,
+    };
+    use windows::Storage::{IStorageItem, StorageFolder};
+    use windows::core::{HSTRING, Interface};
+
+    let supported = StorageProviderSyncRootManager::IsSupported()
+        .map_err(|e| format!("StorageProviderSyncRootManager::IsSupported failed: {e}"))?;
+    if !supported {
+        return Err("StorageProviderSyncRootManager::IsSupported returned false".to_string());
+    }
+
+    let clean_provider = crate::sidebar::clean_provider_name(&config.provider_name);
+    let winrt_id = crate::sidebar::winrt_sync_root_id(&clean_provider);
+    let winrt_id_h = HSTRING::from(&winrt_id);
+    let plain_path = crate::sidebar::strip_extended_win32_prefix(&config.sync_root);
+
+    // If this WinRT ID is currently registered on a different folder (e.g. relocation),
+    // unregister it first so `cldflt` does not keep a stale sync root on the old folder.
+    if let Ok(existing_info) = StorageProviderSyncRootManager::GetSyncRootInformationForId(&winrt_id_h)
+    {
+        let existing_path = existing_info
+            .Path()
+            .and_then(|folder| folder.cast::<IStorageItem>())
+            .and_then(|item| item.Path())
+            .map(|p| p.to_string())
+            .ok();
+        let is_same_folder = existing_path.as_deref().is_some_and(|p| {
+            normalize_win_path_for_cmp(p) == normalize_win_path_for_cmp(&plain_path)
+        });
+        if !is_same_folder {
+            tracing::info!(
+                id = %winrt_id,
+                old_path = ?existing_path,
+                new_path = %plain_path,
+                "unregistering previous WinRT sync root before registering new folder"
+            );
+            if let Err(err) = StorageProviderSyncRootManager::Unregister(&winrt_id_h)
+                && !is_winrt_not_found_hresult(err.code().0 as u32)
+            {
+                tracing::warn!(
+                    id = %winrt_id,
+                    error = %err,
+                    "pre-relocation StorageProviderSyncRootManager::Unregister failed"
+                );
+            }
+            if let Some(old_p) = existing_path.filter(|s| !s.is_empty()) {
+                let _ = cf_unregister_sync_root_idempotent(Path::new(&old_p));
+            }
+        }
+    }
+
+    let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(&plain_path))
+        .map_err(|e| format!("StorageFolder::GetFolderFromPathAsync('{plain_path}') failed: {e}"))?
+        .join()
+        .map_err(|e| format!("StorageFolder::GetFolderFromPathAsync('{plain_path}').join failed: {e}"))?;
+
+    let current_exe = std::env::current_exe().ok();
+    let icon_spec = crate::sidebar::format_winrt_icon_spec(None, current_exe.as_deref());
+    let version = if config.provider_version.trim().is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        config.provider_version.trim()
+    };
+
+    let info = StorageProviderSyncRootInfo::new()
+        .map_err(|e| format!("StorageProviderSyncRootInfo::new failed: {e}"))?;
+    info.SetId(&winrt_id_h)
+        .map_err(|e| format!("SetId('{winrt_id}') failed: {e}"))?;
+    info.SetPath(&folder)
+        .map_err(|e| format!("SetPath('{plain_path}') failed: {e}"))?;
+    info.SetDisplayNameResource(&HSTRING::from(&clean_provider))
+        .map_err(|e| format!("SetDisplayNameResource failed: {e}"))?;
+    info.SetIconResource(&HSTRING::from(&icon_spec))
+        .map_err(|e| format!("SetIconResource('{icon_spec}') failed: {e}"))?;
+    info.SetHydrationPolicy(StorageProviderHydrationPolicy::Partial)
+        .map_err(|e| format!("SetHydrationPolicy failed: {e}"))?;
+    info.SetHydrationPolicyModifier(
+        StorageProviderHydrationPolicyModifier::StreamingAllowed
+            | StorageProviderHydrationPolicyModifier::AutoDehydrationAllowed,
+    )
+    .map_err(|e| format!("SetHydrationPolicyModifier failed: {e}"))?;
+    info.SetPopulationPolicy(StorageProviderPopulationPolicy::Full)
+        .map_err(|e| format!("SetPopulationPolicy failed: {e}"))?;
+    info.SetInSyncPolicy(
+        StorageProviderInSyncPolicy::FileCreationTime
+            | StorageProviderInSyncPolicy::FileReadOnlyAttribute
+            | StorageProviderInSyncPolicy::FileHiddenAttribute
+            | StorageProviderInSyncPolicy::FileSystemAttribute
+            | StorageProviderInSyncPolicy::DirectoryCreationTime
+            | StorageProviderInSyncPolicy::DirectoryReadOnlyAttribute
+            | StorageProviderInSyncPolicy::DirectoryHiddenAttribute
+            | StorageProviderInSyncPolicy::DirectorySystemAttribute
+            | StorageProviderInSyncPolicy::FileLastWriteTime
+            | StorageProviderInSyncPolicy::DirectoryLastWriteTime
+            | StorageProviderInSyncPolicy::PreserveInsyncForSyncEngine,
+    )
+    .map_err(|e| format!("SetInSyncPolicy failed: {e}"))?;
+    info.SetHardlinkPolicy(StorageProviderHardlinkPolicy::None)
+        .map_err(|e| format!("SetHardlinkPolicy failed: {e}"))?;
+    info.SetAllowPinning(true)
+        .map_err(|e| format!("SetAllowPinning failed: {e}"))?;
+    info.SetShowSiblingsAsGroup(false)
+        .map_err(|e| format!("SetShowSiblingsAsGroup failed: {e}"))?;
+    info.SetVersion(&HSTRING::from(version))
+        .map_err(|e| format!("SetVersion failed: {e}"))?;
+    info.SetProtectionMode(StorageProviderProtectionMode::Personal)
+        .map_err(|e| format!("SetProtectionMode failed: {e}"))?;
+    let context_buf = CryptographicBuffer::CreateFromByteArray(&config.provider_id)
+        .map_err(|e| format!("CryptographicBuffer::CreateFromByteArray failed: {e}"))?;
+    info.SetContext(&context_buf)
+        .map_err(|e| format!("SetContext failed: {e}"))?;
+    info.SetProviderId(guid_from_le_bytes(config.provider_id))
+        .map_err(|e| format!("SetProviderId failed: {e}"))?;
+
+    StorageProviderSyncRootManager::Register(&info)
+        .map_err(|e| format!("StorageProviderSyncRootManager::Register('{winrt_id}') failed: {e}"))?;
+
+    Ok(())
+}
+
+/// Registers `config.sync_root` with Windows Explorer Cloud Storage Provider (`StorageProviderSyncRootManager`)
+/// and Cloud Filter API after verifying NTFS volume backing.
+///
+/// Using unpackaged WinRT `StorageProviderSyncRootManager::Register` writes the brokered `HKLM`
+/// `SyncRootManager` registration and Explorer Navigation Pane entry without requiring elevation,
+/// enabling native Cloud Status icons and "Always keep on this device" / "Free up space" menus.
+/// Falls back to raw `CfRegisterSyncRoot` + manual `HKCU` sidebar only if WinRT is unsupported or fails.
+#[cfg(windows)]
+pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
+    crate::drives::validate_ntfs_path(&config.sync_root)?;
+    std::fs::create_dir_all(to_extended_win32_path(&config.sync_root))?;
+
+    match try_register_sync_root_winrt(config) {
+        Ok(()) => {
+            // Preserve root `InSync=1` with on-demand population disabled while keeping
+            // WinRT `StorageProviderSyncRootManager` registration intact.
+            if let Err(err) = cf_register_sync_root_raw(config) {
+                tracing::warn!(
+                    sync_root = %config.sync_root.display(),
+                    error = %err,
+                    "post-WinRT CfRegisterSyncRoot root flag update failed; continuing with WinRT registration"
+                );
+            }
+
+            // Clean up legacy manual HKCU sidebar & HKCU SyncRootManager entries so Explorer
+            // shows exactly one Navigation Pane entry (no duplicates).
+            let legacy_srm_id = crate::sidebar::sync_root_manager_provider_id(
+                &config.provider_name,
+                config.provider_id,
+            );
+            let _ = crate::sidebar::unregister_sync_root_manager(&legacy_srm_id);
+            if is_default_telemount_provider(&config.provider_name) {
+                let _ = crate::sidebar::unregister_explorer_sidebar();
+                let _ = crate::sidebar::unregister_sync_root_manager(
+                    crate::sidebar::TELEMOUNT_SYNC_ROOT_ID,
+                );
+            }
+            crate::sidebar::notify_explorer_shell();
+            Ok(())
+        }
+        Err(winrt_err) => {
+            tracing::warn!(
+                sync_root = %config.sync_root.display(),
+                error = %winrt_err,
+                "WinRT StorageProviderSyncRootManager registration failed; falling back to CfRegisterSyncRoot + manual sidebar"
+            );
+            cf_register_sync_root_raw(config)?;
+            let srm_id = crate::sidebar::sync_root_manager_provider_id(
+                &config.provider_name,
+                config.provider_id,
+            );
+            if let Err(err) = crate::sidebar::register_sync_root_manager(
+                &srm_id,
+                &config.provider_name,
+                &config.sync_root,
+                None,
+            ) {
+                tracing::warn!(error = %err, "SyncRootManager HKCU fallback registration skipped");
+            }
+            if is_default_telemount_provider(&config.provider_name)
+                && let Err(err) =
+                    crate::sidebar::register_explorer_sidebar(&config.sync_root, None)
+            {
+                tracing::warn!(error = %err, "manual HKCU Explorer sidebar fallback skipped");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Unregisters a previously registered Cloud Filter Sync Root for `provider_name` across both WinRT
+/// `StorageProviderSyncRootManager` and `CfUnregisterSyncRoot` (idempotent).
+#[cfg(windows)]
+pub fn unregister_sync_root_for_provider(provider_name: &str, sync_root: &Path) -> Result<()> {
+    use windows::Storage::Provider::StorageProviderSyncRootManager;
+    use windows::Storage::StorageFolder;
+    use windows::core::HSTRING;
+
+    let clean_provider = crate::sidebar::clean_provider_name(provider_name);
+    let winrt_id = crate::sidebar::winrt_sync_root_id(&clean_provider);
+    let winrt_id_h = HSTRING::from(&winrt_id);
+
+    if let Err(err) = StorageProviderSyncRootManager::Unregister(&winrt_id_h)
+        && !is_winrt_not_found_hresult(err.code().0 as u32)
+    {
+        tracing::warn!(
+            id = %winrt_id,
+            error = %err,
+            "StorageProviderSyncRootManager::Unregister returned error"
+        );
+    }
+
+    if !sync_root.as_os_str().is_empty() {
+        let plain_path = crate::sidebar::strip_extended_win32_prefix(sync_root);
+        if !plain_path.is_empty()
+            && Path::new(&plain_path).exists()
+            && let Ok(op) = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(&plain_path))
+            && let Ok(folder) = op.join()
+            && let Ok(folder_info) =
+                StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder)
+            && let Ok(found_id) = folder_info.Id()
+        {
+            let found_id_str = found_id.to_string();
+            let prefix = format!("{clean_provider}!").to_lowercase();
+            if found_id_str != winrt_id
+                && found_id_str.to_lowercase().starts_with(&prefix)
+                && let Err(err) = StorageProviderSyncRootManager::Unregister(&found_id)
+                && !is_winrt_not_found_hresult(err.code().0 as u32)
+            {
+                tracing::warn!(
+                    id = %found_id_str,
+                    error = %err,
+                    "StorageProviderSyncRootManager::Unregister(folder id) returned error"
+                );
+            }
+        }
+    }
+
+    cf_unregister_sync_root_idempotent(sync_root)?;
+
+    if is_default_telemount_provider(&clean_provider) {
+        let _ = crate::sidebar::unregister_explorer_sidebar();
+        let _ = crate::sidebar::unregister_sync_root_manager(crate::sidebar::TELEMOUNT_SYNC_ROOT_ID);
+    }
+    crate::sidebar::notify_explorer_shell();
+    Ok(())
+}
+
+/// Unregisters TeleMount's Cloud Filter Sync Root and cleans up both WinRT and legacy `HKCU` entries.
+#[cfg(windows)]
+pub fn unregister_sync_root(sync_root: &Path) -> Result<()> {
+    unregister_sync_root_for_provider(crate::sidebar::TELEMOUNT_DISPLAY_NAME, sync_root)
 }
 
 #[cfg(windows)]
@@ -380,7 +670,8 @@ impl SyncRootHandle {
             },
         ];
 
-        let root_w = to_wide_null(&config.sync_root.to_string_lossy());
+        let plain_root = crate::sidebar::strip_extended_win32_prefix(&config.sync_root);
+        let root_w = to_wide_null(&plain_root);
         let connection_key = match unsafe {
             CfConnectSyncRoot(
                 PCWSTR::from_raw(root_w.as_ptr()),
@@ -1192,6 +1483,13 @@ pub fn register_sync_root(_config: &SyncRootConfig) -> Result<()> {
 }
 
 #[cfg(not(windows))]
+pub fn unregister_sync_root_for_provider(_provider_name: &str, _sync_root: &Path) -> Result<()> {
+    Err(TmError::Configuration(
+        "CfUnregisterSyncRoot requires Windows".into(),
+    ))
+}
+
+#[cfg(not(windows))]
 pub fn unregister_sync_root(_sync_root: &Path) -> Result<()> {
     Err(TmError::Configuration(
         "CfUnregisterSyncRoot requires Windows".into(),
@@ -1237,6 +1535,10 @@ pub(crate) fn safe_join_rel_path(root: &Path, rel: &str) -> Result<PathBuf> {
 /// shallowest depth first. Skips orphans, parent cycles, and invalid names.
 /// Hydrates `[offset, offset + length)` of a placeholder under `sync_root` without holding a
 /// `SyncRootHandle` mutex (safe to call from background tasks).
+///
+/// Uses `CfOpenFileWithOplock(CF_OPEN_FILE_FLAG_NONE)` (the documented CfApi handle-opening API)
+/// rather than `CreateFileW(..., FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT)` because
+/// `FILE_FLAG_OPEN_NO_RECALL` suppresses disk hydration on Windows 11 `cldflt.sys`.
 #[cfg(windows)]
 pub fn hydrate_placeholder_at(
     sync_root: &Path,
@@ -1244,13 +1546,33 @@ pub fn hydrate_placeholder_at(
     offset: i64,
     length: i64,
 ) -> Result<()> {
-    use windows::Win32::Storage::CloudFilters::{CF_HYDRATE_FLAG_NONE, CfHydratePlaceholder};
+    use windows::Win32::Storage::CloudFilters::{
+        CF_HYDRATE_FLAG_NONE, CF_OPEN_FILE_FLAG_NONE, CfCloseHandle,
+        CfGetWin32HandleFromProtectedHandle, CfHydratePlaceholder, CfOpenFileWithOplock,
+        CfReferenceProtectedHandle, CfReleaseProtectedHandle,
+    };
+    use windows::core::PCWSTR;
 
     let abs = safe_join_rel_path(sync_root, rel_path)?;
-    let (handle, _, _) = open_no_recall_with_attrs(&abs, false)?;
-    let res = unsafe { CfHydratePlaceholder(handle, offset, length, CF_HYDRATE_FLAG_NONE, None) };
+    let wide = to_wide_win32_path(&abs);
+    let protected =
+        unsafe { CfOpenFileWithOplock(PCWSTR::from_raw(wide.as_ptr()), CF_OPEN_FILE_FLAG_NONE) }
+            .map_err(|e| {
+                TmError::SyncRoot(format!(
+                    "CfOpenFileWithOplock('{rel_path}') for hydration failed: {e}"
+                ))
+            })?;
+    if !unsafe { CfReferenceProtectedHandle(protected) } {
+        unsafe { CfCloseHandle(protected) };
+        return Err(TmError::SyncRoot(format!(
+            "CfReferenceProtectedHandle('{rel_path}') failed during hydration"
+        )));
+    }
+    let win32 = unsafe { CfGetWin32HandleFromProtectedHandle(protected) };
+    let res = unsafe { CfHydratePlaceholder(win32, offset, length, CF_HYDRATE_FLAG_NONE, None) };
     unsafe {
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        CfReleaseProtectedHandle(protected);
+        CfCloseHandle(protected);
     }
     res.map_err(|e| TmError::SyncRoot(format!("CfHydratePlaceholder('{rel_path}') failed: {e}")))
 }
@@ -1588,53 +1910,114 @@ pub(crate) fn clear_in_sync_state(path: &Path) {
 }
 
 #[cfg(windows)]
-fn set_pin_state_unspecified_blocking(abs: &Path, rel: &str, echo: &EchoSuppressor) {
+fn set_pin_state_unspecified_blocking(
+    abs: &Path,
+    rel: &str,
+    echo: &EchoSuppressor,
+    require_unpinned: bool,
+) -> bool {
     use windows::Win32::Storage::CloudFilters::{
         CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_NONE, CfSetPinState,
     };
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED};
 
-    let _guard = echo.suppress(rel, DEFAULT_ECHO_GRACE);
-    if let Ok(handle) = open_no_recall_for_pin_state(abs) {
-        let _ = unsafe {
-            CfSetPinState(
-                handle.handle,
-                CF_PIN_STATE_UNSPECIFIED,
-                CF_SET_PIN_FLAG_NONE,
-                None,
-            )
-        };
+    let Ok(handle) = open_no_recall_for_pin_state(abs) else {
+        return false;
+    };
+    if require_unpinned
+        && ((handle.attrs & FILE_ATTRIBUTE_UNPINNED.0) == 0
+            || (handle.attrs & FILE_ATTRIBUTE_PINNED.0) != 0)
+    {
+        return false;
     }
+    let _guard = echo.suppress(rel, DEFAULT_ECHO_GRACE);
+    unsafe {
+        CfSetPinState(
+            handle.handle,
+            CF_PIN_STATE_UNSPECIFIED,
+            CF_SET_PIN_FLAG_NONE,
+            None,
+        )
+    }
+    .is_ok()
 }
 
 /// Dehydrates an `IN_SYNC` file placeholder via exclusive oplock and clears `FILE_ATTRIBUTE_UNPINNED`
-/// (`CF_PIN_STATE_UNSPECIFIED`). Skips locked or dirty (`!IN_SYNC`) files cleanly.
-/// Returns `Some(after_physical_bytes)` if dehydration ran.
+/// (`CF_PIN_STATE_UNSPECIFIED`). Skips locked, dirty (`!IN_SYNC`), or newly re-pinned files cleanly.
+/// Returns `Some(after_physical_bytes)` if dehydration ran or the file was already dehydrated.
 #[cfg(windows)]
 fn dehydrate_and_clear_unpinned_file_blocking(
     abs: &Path,
     rel: &str,
     echo: &EchoSuppressor,
+    require_unpinned: bool,
 ) -> Option<u64> {
     use windows::Win32::Storage::CloudFilters::{
         CF_DEHYDRATE_FLAG_NONE, CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_STATE_IN_SYNC,
         CF_SET_PIN_FLAG_NONE, CfDehydratePlaceholder, CfGetPlaceholderStateFromAttributeTag,
         CfSetPinState,
     };
-
-    let _guard = echo.suppress(rel, DEFAULT_ECHO_GRACE);
-    let oplock = match open_exclusive_oplock_with_attrs(abs, true, true) {
-        Ok(h) => h,
-        Err(OpenOplockError::Missing | OpenOplockError::Locked) => return None,
-        Err(OpenOplockError::Other(msg)) => {
-            tracing::debug!(rel_path = %rel, error = %msg, "skipping unpin dehydration");
-            return None;
-        }
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_UNPINNED,
     };
+
+    // Retry briefly on transient Explorer handles BEFORE installing echo suppression so a brief
+    // shell lock never poisons echo suppression and drops the debounced watcher retry.
+    const RETRY_DELAYS_MS: [u64; 4] = [0, 50, 100, 200];
+    let mut oplock = None;
+    for delay_ms in RETRY_DELAYS_MS {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match open_exclusive_oplock_with_attrs(abs, true, true) {
+            Ok(h) => {
+                oplock = Some(h);
+                break;
+            }
+            Err(OpenOplockError::Locked) => continue,
+            Err(OpenOplockError::Missing) => return None,
+            Err(OpenOplockError::Other(msg)) => {
+                tracing::debug!(rel_path = %rel, error = %msg, "skipping unpin dehydration");
+                return None;
+            }
+        }
+    }
+    let oplock = oplock?;
+
+    // Re-check attributes under the exclusive oplock to avoid TOCTOU races if the user
+    // quickly re-pinned the file or another handler already cleared UNPINNED.
+    if require_unpinned
+        && ((oplock.attrs() & FILE_ATTRIBUTE_UNPINNED.0) == 0
+            || (oplock.attrs() & FILE_ATTRIBUTE_PINNED.0) != 0)
+    {
+        return None;
+    }
+
     let state = unsafe {
         CfGetPlaceholderStateFromAttributeTag(oplock.attrs(), oplock.reparse_tag())
     };
     if !state.contains(CF_PLACEHOLDER_STATE_IN_SYNC) {
         return None;
+    }
+
+    let _guard = echo.suppress(rel, DEFAULT_ECHO_GRACE);
+
+    let recall_set = (oplock.attrs()
+        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_OFFLINE.0))
+        != 0;
+    let already_dehydrated = recall_set && crate::lru::physical_size_on_disk(abs).unwrap_or(1) == 0;
+    if already_dehydrated {
+        let _ = unsafe {
+            CfSetPinState(
+                oplock.win32_handle(),
+                CF_PIN_STATE_UNSPECIFIED,
+                CF_SET_PIN_FLAG_NONE,
+                None,
+            )
+        };
+        drop(oplock);
+        return Some(0);
     }
 
     let dehyd_res = unsafe {
@@ -1673,6 +2056,7 @@ fn dehydrate_and_clear_unpinned_file_blocking(
 /// Shared handler for `FILE_ATTRIBUTE_PINNED` / `FILE_ATTRIBUTE_UNPINNED` transitions invoked by
 /// BOTH `SyncRootWatcher` (files + directories, even when `InSync`) and `cf_cb_notify_file_close_completion`.
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_pin_attributes_for_path(
     sync_root: &Path,
     rel_path: &str,
@@ -1681,6 +2065,7 @@ pub(crate) async fn handle_pin_attributes_for_path(
     read_cache: Option<&Arc<ReadAheadCache>>,
     pin_states: &Arc<Mutex<HashMap<NodeId, bool>>>,
     backend: &dyn CfBackendPort,
+    backend_arc: Option<Arc<dyn CfBackendPort>>,
 ) {
     let Some(info) = read_placeholder_pin_info(abs) else {
         return;
@@ -1694,30 +2079,48 @@ pub(crate) async fn handle_pin_attributes_for_path(
 
     if info.unpinned {
         // User requested "Free up space" — ALWAYS handle even if file was previously unpinned.
-        {
-            let mut guard = pin_states.lock().expect("pin_states lock poisoned");
-            guard.insert(id.node_id, false);
-        }
-        let _ = backend.on_pin_state_changed(id.node_id, false).await;
-
         if !info.is_dir {
             let abs_owned = abs.to_path_buf();
             let rel_owned = rel_path.to_string();
             let echo_cloned = echo.clone();
             let after = tokio::task::spawn_blocking(move || {
-                dehydrate_and_clear_unpinned_file_blocking(&abs_owned, &rel_owned, &echo_cloned)
+                dehydrate_and_clear_unpinned_file_blocking(
+                    &abs_owned,
+                    &rel_owned,
+                    &echo_cloned,
+                    true,
+                )
             })
             .await
             .ok()
             .flatten();
             if let Some(after_bytes) = after {
+                {
+                    let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+                    guard.insert(id.node_id, false);
+                }
+                let _ = backend.on_pin_state_changed(id.node_id, false).await;
                 if let Some(rc) = read_cache {
                     rc.invalidate_node(id.node_id);
                 }
                 let _ = backend.update_hydrated_bytes(id.node_id, after_bytes).await;
+            } else if let Some(latest) = read_placeholder_pin_info(abs)
+                && !latest.pinned
+            {
+                {
+                    let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+                    guard.insert(id.node_id, false);
+                }
+                let _ = backend.on_pin_state_changed(id.node_id, false).await;
             }
         } else {
             // Directory "Free up space": dehydrate all IN_SYNC files recursively and clear UNPINNED.
+            {
+                let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+                guard.insert(id.node_id, false);
+            }
+            let _ = backend.on_pin_state_changed(id.node_id, false).await;
+
             let sync_root_owned = sync_root.to_path_buf();
             let dir_abs = abs.to_path_buf();
             let dir_rel = rel_path.to_string();
@@ -1749,6 +2152,7 @@ pub(crate) async fn handle_pin_attributes_for_path(
                                 &child_abs,
                                 &child_rel,
                                 &echo_cloned,
+                                false,
                             )
                         {
                             dehydrated.push((cid.node_id, after_bytes));
@@ -1761,9 +2165,9 @@ pub(crate) async fn handle_pin_attributes_for_path(
                     {
                         unpinned_ids.push(sid.node_id);
                     }
-                    set_pin_state_unspecified_blocking(&sub_abs, &sub_rel, &echo_cloned);
+                    let _ = set_pin_state_unspecified_blocking(&sub_abs, &sub_rel, &echo_cloned, false);
                 }
-                set_pin_state_unspecified_blocking(&dir_abs, &dir_rel, &echo_cloned);
+                let _ = set_pin_state_unspecified_blocking(&dir_abs, &dir_rel, &echo_cloned, false);
                 (unpinned_ids, dehydrated)
             })
             .await
@@ -1804,18 +2208,40 @@ pub(crate) async fn handle_pin_attributes_for_path(
             let on_disk = crate::lru::physical_size_on_disk(abs).unwrap_or(logical_len);
             if info.recall_on_data_access || (logical_len > 0 && on_disk < logical_len) {
                 let sync_root_owned = sync_root.to_path_buf();
+                let abs_owned = abs.to_path_buf();
                 let rel_owned = rel_path.to_string();
-                let echo_cloned = echo.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _g = echo_cloned.suppress(&rel_owned, DEFAULT_ECHO_GRACE);
-                    if let Err(err) = hydrate_placeholder_at(&sync_root_owned, &rel_owned, 0, -1) {
-                        tracing::debug!(
-                            rel_path = %rel_owned,
-                            error = %err,
-                            "pinned file hydration skipped"
-                        );
+                let node_id = id.node_id;
+                // Acquire EchoGuard BEFORE spawning so concurrent close_completion / watcher
+                // callbacks immediately observe echo suppression and cannot double-hydrate.
+                let echo_guard = echo.suppress(&rel_owned, DEFAULT_ECHO_GRACE);
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _g = echo_guard;
+                        let hyd = hydrate_placeholder_at(&sync_root_owned, &rel_owned, 0, -1);
+                        let after = crate::lru::physical_size_on_disk(&abs_owned)
+                            .unwrap_or(logical_len);
+                        (hyd, after, rel_owned)
+                    })
+                    .await;
+                    if let Ok((hyd, after_bytes, rel_for_log)) = res {
+                        match hyd {
+                            Ok(()) => {
+                                if let Some(bk) = backend_arc {
+                                    let _ = bk.update_hydrated_bytes(node_id, after_bytes).await;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    rel_path = %rel_for_log,
+                                    error = %err,
+                                    "pinned file hydration skipped"
+                                );
+                            }
+                        }
                     }
                 });
+            } else {
+                let _ = backend.update_hydrated_bytes(id.node_id, on_disk).await;
             }
         } else {
             // Directory "Always keep on this device": notify & hydrate nested placeholders recursively.
@@ -1836,8 +2262,8 @@ pub(crate) async fn handle_pin_attributes_for_path(
                     if let Some(cinfo) = read_placeholder_pin_info(&child_abs)
                         && let Some(cid) = cinfo.identity
                     {
-                        let needs_hydrate = if child_is_dir {
-                            false
+                        let (needs_hydrate, on_disk, logical_len) = if child_is_dir {
+                            (false, 0, 0)
                         } else {
                             let child_ext = to_extended_win32_path(&child_abs);
                             let logical_len = std::fs::symlink_metadata(&child_ext)
@@ -1845,9 +2271,19 @@ pub(crate) async fn handle_pin_attributes_for_path(
                                 .unwrap_or(0);
                             let on_disk =
                                 crate::lru::physical_size_on_disk(&child_abs).unwrap_or(logical_len);
-                            cinfo.recall_on_data_access || (logical_len > 0 && on_disk < logical_len)
+                            let needs =
+                                cinfo.recall_on_data_access || (logical_len > 0 && on_disk < logical_len);
+                            (needs, on_disk, logical_len)
                         };
-                        found.push((cid.node_id, child_rel, needs_hydrate));
+                        found.push((
+                            cid.node_id,
+                            child_rel,
+                            child_abs,
+                            child_is_dir,
+                            needs_hydrate,
+                            on_disk,
+                            logical_len,
+                        ));
                     }
                 }
                 found
@@ -1856,7 +2292,9 @@ pub(crate) async fn handle_pin_attributes_for_path(
             .unwrap_or_default();
 
             let mut to_hydrate = Vec::new();
-            for (child_id, child_rel, needs_hydrate) in children {
+            for (child_id, child_rel, child_abs, child_is_dir, needs_hydrate, on_disk, logical_len) in
+                children
+            {
                 let child_prev = {
                     let mut guard = pin_states.lock().expect("pin_states lock poisoned");
                     let p = guard.get(&child_id).copied();
@@ -1867,21 +2305,41 @@ pub(crate) async fn handle_pin_attributes_for_path(
                     let _ = backend.on_pin_state_changed(child_id, true).await;
                 }
                 if needs_hydrate {
-                    to_hydrate.push(child_rel);
+                    let echo_guard = echo.suppress(&child_rel, DEFAULT_ECHO_GRACE);
+                    to_hydrate.push((child_id, child_rel, child_abs, logical_len, echo_guard));
+                } else if !child_is_dir {
+                    let _ = backend.update_hydrated_bytes(child_id, on_disk).await;
                 }
             }
             if !to_hydrate.is_empty() {
                 let sync_root_owned = sync_root.to_path_buf();
-                let echo_cloned = echo.clone();
-                tokio::task::spawn_blocking(move || {
-                    for rel in to_hydrate {
-                        let _g = echo_cloned.suppress(&rel, DEFAULT_ECHO_GRACE);
-                        if let Err(err) = hydrate_placeholder_at(&sync_root_owned, &rel, 0, -1) {
-                            tracing::debug!(
-                                rel_path = %rel,
-                                error = %err,
-                                "pinned directory child hydration skipped"
-                            );
+                tokio::spawn(async move {
+                    let hydrated = tokio::task::spawn_blocking(move || {
+                        let mut updated = Vec::new();
+                        for (child_id, rel, child_abs, logical_len, echo_guard) in to_hydrate {
+                            let _g = echo_guard;
+                            match hydrate_placeholder_at(&sync_root_owned, &rel, 0, -1) {
+                                Ok(()) => {
+                                    let after = crate::lru::physical_size_on_disk(&child_abs)
+                                        .unwrap_or(logical_len);
+                                    updated.push((child_id, after));
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        rel_path = %rel,
+                                        error = %err,
+                                        "pinned directory child hydration skipped"
+                                    );
+                                }
+                            }
+                        }
+                        updated
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if let Some(bk) = backend_arc {
+                        for (child_id, after_bytes) in hydrated {
+                            let _ = bk.update_hydrated_bytes(child_id, after_bytes).await;
                         }
                     }
                 });
@@ -1890,17 +2348,14 @@ pub(crate) async fn handle_pin_attributes_for_path(
         return;
     }
 
-    // Neither PINNED nor UNPINNED: only notify backend if transitioning away from previously pinned.
+    // Neither PINNED nor UNPINNED: notify backend if transitioning away from pinned OR on first
+    // observation in this session (handles unchecking "Always keep on this device" after restart).
     let cleared_pin = {
         let mut guard = pin_states.lock().expect("pin_states lock poisoned");
         match guard.get(&id.node_id).copied() {
-            Some(true) => {
+            Some(true) | None => {
                 guard.insert(id.node_id, false);
                 true
-            }
-            None => {
-                guard.insert(id.node_id, false);
-                false
             }
             Some(false) => false,
         }
@@ -2056,20 +2511,34 @@ impl ExclusiveOplockHandle {
 }
 
 #[cfg(windows)]
+fn restore_readonly_attribute_only(wide: &[u16]) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+        INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::core::PCWSTR;
+
+    let cur = unsafe { GetFileAttributesW(PCWSTR::from_raw(wide.as_ptr())) };
+    if cur != INVALID_FILE_ATTRIBUTES && (cur & FILE_ATTRIBUTE_READONLY.0) == 0 {
+        let _ = unsafe {
+            SetFileAttributesW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(cur | FILE_ATTRIBUTE_READONLY.0),
+            )
+        };
+    }
+}
+
+#[cfg(windows)]
 impl Drop for ExclusiveOplockHandle {
     fn drop(&mut self) {
         use windows::Win32::Storage::CloudFilters::{CfCloseHandle, CfReleaseProtectedHandle};
-        use windows::Win32::Storage::FileSystem::SetFileAttributesW;
-        use windows::core::PCWSTR;
         unsafe {
             CfReleaseProtectedHandle(self.protected);
             CfCloseHandle(self.protected);
-            if let Some((wide, orig_attrs)) = self.restore_readonly.take() {
-                let _ = SetFileAttributesW(
-                    PCWSTR::from_raw(wide.as_ptr()),
-                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(orig_attrs),
-                );
-            }
+        }
+        if let Some((wide, _orig_attrs)) = self.restore_readonly.take() {
+            restore_readonly_attribute_only(&wide);
         }
     }
 }
@@ -2237,16 +2706,11 @@ struct NoRecallHandle {
 impl Drop for NoRecallHandle {
     fn drop(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
-        use windows::core::PCWSTR;
         unsafe {
             let _ = CloseHandle(self.handle);
-            if let Some((wide, orig_attrs)) = self.restore_readonly.take() {
-                let _ = SetFileAttributesW(
-                    PCWSTR::from_raw(wide.as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(orig_attrs),
-                );
-            }
+        }
+        if let Some((wide, _orig_attrs)) = self.restore_readonly.take() {
+            restore_readonly_attribute_only(&wide);
         }
     }
 }
@@ -2391,59 +2855,6 @@ fn open_no_recall_with_access(path: &Path, access: u32) -> Result<NoRecallHandle
         reparse_tag: info.ReparseTag,
         restore_readonly,
     })
-}
-
-#[cfg(windows)]
-fn open_no_recall_with_attrs(
-    path: &Path,
-    write_access: bool,
-) -> Result<(windows::Win32::Foundation::HANDLE, u32, u32)> {
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx,
-        OPEN_EXISTING,
-    };
-    use windows::core::PCWSTR;
-
-    let access = if write_access {
-        GENERIC_READ.0 | GENERIC_WRITE.0
-    } else {
-        GENERIC_READ.0
-    };
-    let wide = to_wide_win32_path(path);
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
-            None,
-        )
-    }
-    .map_err(|e| TmError::SyncRoot(format!("CreateFileW('{}') failed: {e}", path.display())))?;
-
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    if let Err(err) = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileAttributeTagInfo,
-            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-        )
-    } {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return Err(TmError::SyncRoot(format!(
-            "GetFileInformationByHandleEx('{}') failed: {err}",
-            path.display()
-        )));
-    }
-    Ok((handle, info.FileAttributes, info.ReparseTag))
 }
 
 #[cfg(windows)]
@@ -3249,6 +3660,7 @@ unsafe extern "system" fn cf_cb_notify_file_close_completion(
                 Some(&read_cache),
                 &pin_states,
                 backend.as_ref(),
+                Some(Arc::clone(&backend)),
             )
             .await;
 
@@ -3353,8 +3765,31 @@ unsafe extern "system" fn cf_cb_notify_dehydrate_completion(
         if let Some(id) = callback_identity(info) {
             ctx.read_cache.invalidate_node(id.node_id);
             let backend = Arc::clone(&ctx.backend);
+            let echo = Arc::clone(&ctx.echo);
+            let pin_states = Arc::clone(&ctx.pin_states);
+            let sync_root = ctx.sync_root.clone();
+            let rel_path = callback_rel_path(&ctx.sync_root, info);
             ctx.rt.spawn(async move {
                 let _ = backend.update_hydrated_bytes(id.node_id, 0).await;
+                if let Some(rel) = rel_path
+                    && let Ok(abs) = safe_join_rel_path(&sync_root, &rel)
+                    && let Some(pinfo) = read_placeholder_pin_info(&abs)
+                    && pinfo.unpinned
+                    && !pinfo.pinned
+                {
+                    let cleared = tokio::task::spawn_blocking(move || {
+                        set_pin_state_unspecified_blocking(&abs, &rel, &echo, true)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if cleared {
+                        {
+                            let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+                            guard.insert(id.node_id, false);
+                        }
+                        let _ = backend.on_pin_state_changed(id.node_id, false).await;
+                    }
+                }
             });
         }
     });
@@ -3629,8 +4064,10 @@ mod tests {
     #[test]
     fn sync_root_config_wires_cache_limit_and_read_ahead_bytes() {
         let cfg = SyncRootConfig::new(PathBuf::from(r"D:\TeleMount"))
+            .with_provider_version("2.3.4")
             .with_cache_limit_bytes(5 * 1024 * 1024 * 1024)
             .with_read_ahead_bytes(8 * 1024 * 1024);
+        assert_eq!(cfg.provider_version, "2.3.4");
         assert_eq!(cfg.cache_limit_bytes, 5 * 1024 * 1024 * 1024);
         assert_eq!(cfg.read_ahead_bytes, 8 * 1024 * 1024);
         assert_eq!(cfg.effective_read_ahead_bytes(), 8 * 1024 * 1024);
@@ -3638,5 +4075,476 @@ mod tests {
         let mut cfg_direct = SyncRootConfig::new(PathBuf::from(r"D:\TeleMount"));
         cfg_direct.read_ahead_bytes = 2 * 1024 * 1024;
         assert_eq!(cfg_direct.effective_read_ahead_bytes(), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn winrt_and_cf_idempotent_hresult_helpers_classify_codes() {
+        assert!(is_winrt_not_found_hresult(0x8007_0490));
+        assert!(is_winrt_not_found_hresult(0x8007_0002));
+        assert!(is_winrt_not_found_hresult(0x8007_0003));
+        assert!(!is_winrt_not_found_hresult(0x8007_0005)); // E_ACCESSDENIED
+        assert!(!is_winrt_not_found_hresult(0x8007_0057)); // E_INVALIDARG
+
+        assert!(is_cf_not_sync_root_hresult(0x8007_0178)); // ERROR_NOT_A_CLOUD_FILE
+        assert!(is_cf_not_sync_root_hresult(0x8007_0186)); // ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT
+        assert!(is_cf_not_sync_root_hresult(0x8007_0490)); // ERROR_NOT_FOUND
+        assert!(is_cf_not_sync_root_hresult(0x8007_0002)); // ERROR_FILE_NOT_FOUND
+        assert!(is_cf_not_sync_root_hresult(0x8007_0003)); // ERROR_PATH_NOT_FOUND
+        assert!(!is_cf_not_sync_root_hresult(0x8007_0005));
+
+        assert!(is_default_telemount_provider("TeleMount"));
+        assert!(is_default_telemount_provider("  telemount "));
+        assert!(is_default_telemount_provider(""));
+        assert!(!is_default_telemount_provider("TeleMountVerifyProbe"));
+
+        assert_eq!(
+            normalize_win_path_for_cmp(r"\\?\D:\AppData\TeleMount\"),
+            normalize_win_path_for_cmp("d:/appdata/telemount")
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn winrt_sync_root_register_connect_pin_dehydrate_relocate_and_cleanup() {
+        use crate::port::{BoxFuture, DehydrationCandidate};
+        use windows::Storage::Provider::{
+            StorageProviderHydrationPolicy, StorageProviderPopulationPolicy,
+            StorageProviderProtectionMode, StorageProviderSyncRootManager,
+        };
+        use windows::Storage::StorageFolder;
+        use windows::Win32::Storage::CloudFilters::{
+            CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, CfSetPinState,
+        };
+        use windows::core::HSTRING;
+
+        if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
+            return;
+        }
+
+        // Pick a disposable NTFS base directory (prefer D:\ if NTFS, else system temp).
+        let base_dir = if crate::drives::validate_ntfs_path(Path::new(r"D:\")).is_ok() {
+            PathBuf::from(r"D:\")
+        } else if crate::drives::validate_ntfs_path(&std::env::temp_dir()).is_ok() {
+            std::env::temp_dir()
+        } else {
+            return;
+        };
+
+        let tag_uuid = uuid::Uuid::now_v7();
+        let short = &tag_uuid.simple().to_string()[..10];
+        let probe_provider = format!("TeleMountVerify_{short}");
+        let probe_provider_id = *tag_uuid.as_bytes();
+        let dir1 = base_dir.join(format!("_tm_verify_shell_{short}_a"));
+        let dir2 = base_dir.join(format!("_tm_verify_shell_{short}_b"));
+
+        struct ProbeCleanupGuard {
+            provider: String,
+            dirs: Vec<PathBuf>,
+        }
+        impl Drop for ProbeCleanupGuard {
+            fn drop(&mut self) {
+                // First delete any files inside dirs while sync root/provider may still be valid,
+                // then unregister WinRT + cldflt, then remove dirs.
+                for d in &self.dirs {
+                    if let Ok(rd) = std::fs::read_dir(d) {
+                        for entry in rd.flatten() {
+                            clear_readonly_recursive(&entry.path());
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                for d in &self.dirs {
+                    let _ = unregister_sync_root_for_provider(&self.provider, d);
+                }
+                for d in &self.dirs {
+                    clear_readonly_recursive(d);
+                    let _ = std::fs::remove_dir_all(d);
+                }
+            }
+        }
+        let _cleanup = ProbeCleanupGuard {
+            provider: probe_provider.clone(),
+            dirs: vec![dir1.clone(), dir2.clone()],
+        };
+
+        #[derive(Default)]
+        struct ProbeBackend {
+            files: Mutex<HashMap<NodeId, Vec<u8>>>,
+            fetch_calls: Mutex<Vec<(NodeId, u64, u64)>>,
+            pin_events: Mutex<Vec<(NodeId, bool)>>,
+            hydrated_bytes: Mutex<HashMap<NodeId, u64>>,
+        }
+        impl CfBackendPort for ProbeBackend {
+            fn fetch_range(
+                &self,
+                node_id: NodeId,
+                offset: u64,
+                length: u64,
+            ) -> BoxFuture<Result<Vec<u8>>> {
+                self.fetch_calls
+                    .lock()
+                    .unwrap()
+                    .push((node_id, offset, length));
+                let data = self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let start = (offset as usize).min(data.len());
+                let end = start.saturating_add(length as usize).min(data.len());
+                let slice = data[start..end].to_vec();
+                Box::pin(async move { Ok(slice) })
+            }
+            fn list_children(&self, _p: Option<NodeId>) -> BoxFuture<Result<Vec<RemoteNodeEntry>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn stat_by_path(&self, _r: &str) -> BoxFuture<Result<Option<RemoteNodeEntry>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn on_local_dirty(&self, _r: &str, _s: u64, _m: i64) -> BoxFuture<Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn on_local_mkdir(&self, _r: &str) -> BoxFuture<Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn on_local_rename(&self, _o: &str, _n: &str) -> BoxFuture<Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn on_local_delete(&self, _r: &str, _d: bool) -> BoxFuture<Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn on_pin_state_changed(&self, node_id: NodeId, pinned: bool) -> BoxFuture<Result<()>> {
+                self.pin_events.lock().unwrap().push((node_id, pinned));
+                Box::pin(async { Ok(()) })
+            }
+            fn record_access(&self, node_id: NodeId, bytes: u64) -> BoxFuture<Result<()>> {
+                self.hydrated_bytes.lock().unwrap().insert(node_id, bytes);
+                Box::pin(async { Ok(()) })
+            }
+            fn update_hydrated_bytes(&self, node_id: NodeId, bytes: u64) -> BoxFuture<Result<()>> {
+                self.hydrated_bytes.lock().unwrap().insert(node_id, bytes);
+                Box::pin(async { Ok(()) })
+            }
+            fn lru_dehydration_candidates(
+                &self,
+            ) -> BoxFuture<Result<Vec<DehydrationCandidate>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        // Verify `\\?\`-prefixed sync root paths are stripped cleanly before calling WinRT.
+        let verbatim_dir1 = PathBuf::from(format!(r"\\?\{}", dir1.display()));
+        let mut cfg1 = SyncRootConfig::new(verbatim_dir1);
+        cfg1.provider_name = probe_provider.clone();
+        cfg1.provider_id = probe_provider_id;
+        register_sync_root(&cfg1).expect("WinRT register_sync_root on dir1");
+
+        // Verify WinRT SyncRootManager metadata on dir1.
+        let plain_dir1 = crate::sidebar::strip_extended_win32_prefix(&dir1);
+        let folder1 = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(&plain_dir1))
+            .expect("GetFolderFromPathAsync(dir1)")
+            .join()
+            .expect("join folder1");
+        let info1 = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder1)
+            .expect("GetSyncRootInformationForFolder(dir1)");
+        let expected_winrt_id = crate::sidebar::winrt_sync_root_id(&probe_provider);
+        assert_eq!(info1.Id().unwrap().to_string(), expected_winrt_id);
+        assert_eq!(
+            info1.DisplayNameResource().unwrap().to_string(),
+            probe_provider
+        );
+        let icon_res = info1.IconResource().unwrap().to_string();
+        assert!(icon_res.ends_with(",0"), "unexpected IconResource: {icon_res}");
+        assert!(!icon_res.starts_with('"') && !icon_res.starts_with(r"\\?\"));
+        assert!(info1.AllowPinning().unwrap());
+        assert_eq!(
+            info1.HydrationPolicy().unwrap(),
+            StorageProviderHydrationPolicy::Partial
+        );
+        assert_eq!(
+            info1.PopulationPolicy().unwrap(),
+            StorageProviderPopulationPolicy::Full
+        );
+        assert_eq!(
+            info1.ProtectionMode().unwrap(),
+            StorageProviderProtectionMode::Personal
+        );
+        // Verify post-WinRT CfRegisterSyncRoot updated the root directory to InSync=1 with
+        // on-demand population disabled (no FILE_ATTRIBUTE_RECALL_ON_OPEN) while keeping WinRT intact.
+        {
+            use windows::Win32::Storage::CloudFilters::{
+                CF_IN_SYNC_STATE_IN_SYNC, CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_INFO_BASIC,
+                CfGetPlaceholderInfo,
+            };
+            use windows::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_TAG_INFO,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+            };
+            use windows::core::PCWSTR;
+
+            let wide = to_wide_null(&plain_dir1);
+            let h = unsafe {
+                CreateFileW(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    FILE_READ_ATTRIBUTES.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS
+                        | FILE_FLAG_OPEN_REPARSE_POINT
+                        | FILE_FLAG_OPEN_NO_RECALL,
+                    None,
+                )
+            }
+            .expect("open sync root dir");
+            let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+            unsafe {
+                GetFileInformationByHandleEx(
+                    h,
+                    FileAttributeTagInfo,
+                    (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                    size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            }
+            .expect("GetFileInformationByHandleEx on root");
+            let mut buf = [0u64; 32];
+            let mut returned = 0u32;
+            unsafe {
+                CfGetPlaceholderInfo(
+                    h,
+                    CF_PLACEHOLDER_INFO_BASIC,
+                    buf.as_mut_ptr().cast(),
+                    size_of_val(&buf) as u32,
+                    Some(&mut returned),
+                )
+            }
+            .expect("CfGetPlaceholderInfo(BASIC) on root");
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+            let basic = unsafe { &*(buf.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>()) };
+            assert_eq!(
+                basic.InSyncState, CF_IN_SYNC_STATE_IN_SYNC,
+                "sync root directory should be InSync=1 after post-WinRT CfRegisterSyncRoot update"
+            );
+            assert_eq!(
+                tag.FileAttributes & FILE_ATTRIBUTE_RECALL_ON_OPEN.0,
+                0,
+                "sync root directory should have on-demand population disabled"
+            );
+        }
+
+        // Connect SyncRootHandle and exercise placeholder creation, pin hydration, and "Free up space".
+        let backend = Arc::new(ProbeBackend::default());
+        let cloud_id = NodeId::new();
+        let local_id = NodeId::new();
+        let payload = vec![0x5Au8; 8192];
+        backend
+            .files
+            .lock()
+            .unwrap()
+            .insert(cloud_id, payload.clone());
+
+        let mut connect_cfg = cfg1.clone();
+        connect_cfg.sync_root = dir1.clone();
+        connect_cfg.debounce_ms = 100;
+        let port_dyn: Arc<dyn CfBackendPort> = backend.clone();
+        let mut handle = SyncRootHandle::connect(&connect_cfg, port_dyn.clone(), Handle::current())
+            .expect("CfConnectSyncRoot after WinRT Register");
+
+        // 1) Online-only cloud placeholder -> verify dehydrated state.
+        let cloud_entry = RemoteNodeEntry {
+            node_id: cloud_id,
+            parent_id: None,
+            name: "cloud.bin".to_string(),
+            is_dir: false,
+            size: payload.len() as u64,
+            mtime_ms: 1_700_000_000_000,
+            created_ms: 1_700_000_000_000,
+        };
+        handle
+            .upsert_remote_placeholder("cloud.bin", &cloud_entry, true)
+            .expect("create dehydrated cloud placeholder");
+        let cloud_path = dir1.join("cloud.bin");
+        let cloud_info = read_placeholder_pin_info(&cloud_path).expect("cloud pin info");
+        assert!(cloud_info.is_placeholder && cloud_info.in_sync);
+        assert!(cloud_info.recall_on_data_access);
+        assert_eq!(physical_size_on_disk(&cloud_path).unwrap(), 0);
+
+        // Wait past upsert's echo suppression window so SyncRootWatcher processes Explorer-like
+        // attribute mutations automatically without manual handle_pin_attributes_for_path calls.
+        tokio::time::sleep(DEFAULT_ECHO_GRACE + Duration::from_millis(200)).await;
+
+        // 2) Simulate Explorer "Always keep on this device" on cloud.bin -> watcher / CfApi
+        //    automatically hydrates & keeps PINNED state.
+        {
+            let h = open_no_recall_for_pin_state(&cloud_path).expect("open cloud for pin");
+            unsafe { CfSetPinState(h.handle, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE, None) }
+                .expect("CfSetPinState(PINNED)");
+        }
+        // Wait up to 3 s for automatic watcher + background pin hydration to complete.
+        let mut hydrated_ok = false;
+        for _ in 0..60 {
+            if let Some(pinfo) = read_placeholder_pin_info(&cloud_path)
+                && pinfo.pinned
+                && !pinfo.recall_on_data_access
+                && physical_size_on_disk(&cloud_path).unwrap_or(0) >= payload.len() as u64
+                && backend
+                    .hydrated_bytes
+                    .lock()
+                    .unwrap()
+                    .get(&cloud_id)
+                    .copied()
+                    .unwrap_or(0)
+                    >= payload.len() as u64
+            {
+                hydrated_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            hydrated_ok,
+            "pinned placeholder should automatically hydrate via watcher and keep PINNED state (pinfo={:?}, phys={:?})",
+            read_placeholder_pin_info(&cloud_path),
+            physical_size_on_disk(&cloud_path),
+        );
+        assert!(
+            backend
+                .pin_events
+                .lock()
+                .unwrap()
+                .contains(&(cloud_id, true))
+        );
+
+        // 3) Hydrated local placeholder (`mark_in_sync`) -> simulate Explorer "Free up space"
+        //    and verify SyncRootWatcher automatically dehydrates, clears UNPINNED, and zeroes hydrated_bytes.
+        let local_path = dir1.join("local.bin");
+        std::fs::write(&local_path, &payload).expect("write local.bin");
+        handle
+            .mark_in_sync("local.bin", local_id, false)
+            .expect("mark_in_sync(local.bin)");
+        let local_before = read_placeholder_pin_info(&local_path).expect("local pin info before");
+        assert!(local_before.is_placeholder && local_before.in_sync);
+        assert!(!local_before.recall_on_data_access);
+        assert!(physical_size_on_disk(&local_path).unwrap() >= payload.len() as u64);
+
+        tokio::time::sleep(DEFAULT_ECHO_GRACE + Duration::from_millis(200)).await;
+
+        {
+            let h = open_no_recall_for_pin_state(&local_path).expect("open local for unpin");
+            unsafe { CfSetPinState(h.handle, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None) }
+                .expect("CfSetPinState(UNPINNED)");
+        }
+        let mut dehydrated_ok = false;
+        for _ in 0..60 {
+            if let Some(pinfo) = read_placeholder_pin_info(&local_path)
+                && pinfo.is_placeholder
+                && pinfo.in_sync
+                && pinfo.recall_on_data_access
+                && !pinfo.unpinned
+                && !pinfo.pinned
+                && physical_size_on_disk(&local_path).unwrap_or(1) == 0
+                && backend.hydrated_bytes.lock().unwrap().get(&local_id).copied() == Some(0)
+            {
+                dehydrated_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            dehydrated_ok,
+            "Free up space should automatically dehydrate local.bin and clear UNPINNED via watcher (pinfo={:?}, phys={:?}, hydrated={:?})",
+            read_placeholder_pin_info(&local_path),
+            physical_size_on_disk(&local_path),
+            backend.hydrated_bytes.lock().unwrap().get(&local_id).copied(),
+        );
+
+        // 4) "Free up space" on an ALREADY-dehydrated placeholder also clears UNPINNED cleanly.
+        let pin_states = Arc::new(Mutex::new(HashMap::new()));
+        let echo = EchoSuppressor::new();
+        {
+            let h = open_no_recall_for_pin_state(&local_path).expect("open local for re-unpin");
+            unsafe { CfSetPinState(h.handle, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None) }
+                .expect("CfSetPinState(UNPINNED) on dehydrated file");
+        }
+        handle_pin_attributes_for_path(
+            &dir1,
+            "local.bin",
+            &local_path,
+            &echo,
+            Some(handle.read_cache()),
+            &pin_states,
+            backend.as_ref(),
+            Some(port_dyn),
+        )
+        .await;
+        let local_after2 = read_placeholder_pin_info(&local_path).expect("local pin info 2");
+        assert!(!local_after2.unpinned && local_after2.recall_on_data_access);
+
+        // 4b) TOCTOU protection: calling dehydrate_and_clear_unpinned_file_blocking(..., true)
+        //     or set_pin_state_unspecified_blocking(..., true) on a PINNED file is a strict no-op.
+        let echo_toctou = EchoSuppressor::new();
+        assert_eq!(
+            dehydrate_and_clear_unpinned_file_blocking(&cloud_path, "cloud.bin", &echo_toctou, true),
+            None,
+            "require_unpinned must refuse to dehydrate or unpin a PINNED file"
+        );
+        assert!(
+            !set_pin_state_unspecified_blocking(&cloud_path, "cloud.bin", &echo_toctou, true),
+            "require_unpinned must refuse to clear pin state on a PINNED file"
+        );
+        let cloud_still_pinned = read_placeholder_pin_info(&cloud_path).expect("cloud still pinned");
+        assert!(
+            cloud_still_pinned.pinned && !cloud_still_pinned.recall_on_data_access,
+            "PINNED file must remain pinned & hydrated after stale unpin attempt"
+        );
+        assert!(
+            !echo_toctou.is_suppressed("cloud.bin"),
+            "no-op unpin check must not install echo suppression"
+        );
+
+        // Remove cloud placeholders while provider is still connected so NTFS dir cleanup succeeds cleanly.
+        let _ = handle.remove_remote_placeholder("cloud.bin", false);
+        let _ = handle.remove_remote_placeholder("local.bin", false);
+
+        handle.disconnect().expect("disconnect probe handle");
+        drop(handle);
+
+        // 5) Relocation: registering the same provider on dir2 unregisters dir1 cleanly.
+        let mut cfg2 = SyncRootConfig::new(dir2.clone());
+        cfg2.provider_name = probe_provider.clone();
+        cfg2.provider_id = probe_provider_id;
+        register_sync_root(&cfg2).expect("relocate WinRT register_sync_root to dir2");
+
+        let plain_dir2 = crate::sidebar::strip_extended_win32_prefix(&dir2);
+        let folder2 = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(&plain_dir2))
+            .expect("GetFolderFromPathAsync(dir2)")
+            .join()
+            .expect("join folder2");
+        let info2 = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder2)
+            .expect("GetSyncRootInformationForFolder(dir2)");
+        assert_eq!(info2.Id().unwrap().to_string(), expected_winrt_id);
+        assert!(
+            StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder1).is_err(),
+            "old dir1 should no longer be registered after relocation to dir2"
+        );
+
+        // 6) Clean unregister + idempotent second unregister.
+        unregister_sync_root_for_provider(&probe_provider, &dir2)
+            .expect("unregister probe sync root");
+        assert!(
+            StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(
+                &expected_winrt_id
+            ))
+            .is_err(),
+            "WinRT SyncRootManager entry should be removed after unregister"
+        );
+        unregister_sync_root_for_provider(&probe_provider, &dir2)
+            .expect("second unregister should be idempotent");
     }
 }
