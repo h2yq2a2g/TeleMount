@@ -9,22 +9,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use notify::RecursiveMode;
 use notify_debouncer_mini::{
-    Config as DebounceConfig, DebouncedEventBatch, Debouncer, new_debouncer_opt,
+    Config as DebounceConfig, DebouncedEvent, DebouncedEventBatch, DebouncedEventKind, Debouncer,
+    new_debouncer_opt,
 };
 use tm_core::{
-    DEFAULT_LOCAL_SYNC_DEBOUNCE_MS, IgnoreMatcher, Result, SyncFolderMode, SyncFolderPair,
-    SyncPairId, TmError, format_conflict_filename,
+    DEFAULT_LOCAL_SYNC_DEBOUNCE_MS, DEFAULT_LOCAL_SYNC_IGNORE_PATTERNS, IgnoreMatcher, Result,
+    SyncFolderMode, SyncFolderPair, SyncPairId, TmError, format_conflict_filename,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use crate::backend::{LocalSyncBackend, RemoteEntryMeta, SyncEntryState};
+use crate::backend::{
+    LocalSyncBackend, LocalSyncConflictKind, LocalSyncConflictRecord, RemoteEntryMeta,
+    SyncEntryState,
+};
 use crate::status::{LocalSyncStatusSnapshot, PairSyncStatus, ReconcileReport};
 
-/// Timestamp tolerance (ms) when comparing local vs remote mtimes across filesystems.
+/// Timestamp tolerance (ms) ONLY for baseline-less cross-FS comparison (`loc.mtime_ms` vs `rem.mtime_ms`).
 const MTIME_TOLERANCE_MS: i64 = 2_000;
-/// Trailing grace window kept after a local write/download/delete finishes to swallow watcher echoes.
-const LOCAL_ECHO_GRACE: Duration = Duration::from_millis(2_000);
+/// Base cushion added on top of `2 * debounce_ms` (notify batch_mode max delay) to swallow watcher echoes.
+const ECHO_GRACE_CUSHION_MS: u64 = 1_500;
+/// Internal staging pattern always ignored even if the user clears all global ignore patterns.
+const INTERNAL_DOWNLOAD_TMP_PATTERN: &str = "*.tm2dl.tmp";
 /// Maximum attempts when disambiguating same-day conflict copy filenames.
 const MAX_CONFLICT_SUFFIX_ATTEMPTS: u32 = 10_000;
 
@@ -149,10 +155,74 @@ struct SharedState {
     sync_lock: Arc<AsyncMutex<()>>,
     debouncer: Arc<Mutex<Option<Debouncer<notify::RecommendedWatcher>>>>,
     watched_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    rescan_pending: Arc<AtomicBool>,
+    rescan_running: Arc<AtomicBool>,
+    remote_dirty_pairs: Arc<Mutex<HashSet<SyncPairId>>>,
+    remote_reconcile_running: Arc<AtomicBool>,
     status_tx: watch::Sender<LocalSyncStatusSnapshot>,
 }
 
 impl SharedState {
+    /// Computes echo suppression grace exceeding `notify-debouncer-mini` `batch_mode` max delay (`2 * debounce_ms + 1500ms`).
+    fn echo_grace(&self) -> Duration {
+        let debounce_ms = self
+            .config
+            .lock()
+            .expect("config lock poisoned")
+            .debounce_ms;
+        Duration::from_millis(
+            debounce_ms
+                .saturating_mul(2)
+                .saturating_add(ECHO_GRACE_CUSHION_MS),
+        )
+    }
+
+    /// Suppresses `abs`'s parent and any newly created ancestor directories up to `pair_root`,
+    /// then creates missing parent directories so `create_dir_all` / `rename` echoes are swallowed.
+    fn suppress_parent_and_create_dirs(
+        &self,
+        pair_root: &Path,
+        abs: &Path,
+        grace: Duration,
+    ) -> Result<Vec<LocalEchoGuard>> {
+        let Some(parent) = abs.parent() else {
+            return Ok(Vec::new());
+        };
+        let root_key = normalize_abs_key(pair_root);
+        let mut to_suppress = Vec::new();
+        let mut cur = parent.to_path_buf();
+        while normalize_abs_key(&cur) != root_key {
+            let existed = cur.exists();
+            to_suppress.push(cur.clone());
+            if existed {
+                break;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+        let mut guards = Vec::with_capacity(to_suppress.len());
+        for dir in to_suppress {
+            guards.push(self.echo.suppress(&dir, grace));
+        }
+        std::fs::create_dir_all(parent)?;
+        Ok(guards)
+    }
+
+    /// Suppresses `abs`'s immediate parent (if inside `pair_root`) so file unlink/rename metadata
+    /// updates on the parent directory do not trigger unnecessary sibling tree walks.
+    fn suppress_immediate_parent(
+        &self,
+        pair_root: &Path,
+        abs: &Path,
+        grace: Duration,
+    ) -> Option<LocalEchoGuard> {
+        let parent = abs.parent()?;
+        if normalize_abs_key(parent) == normalize_abs_key(pair_root) {
+            return None;
+        }
+        Some(self.echo.suppress(parent, grace))
+    }
     fn emit_status(&self) {
         let pairs_guard = self.pairs.lock().expect("pairs lock poisoned");
         let paused = self.paused.load(Ordering::Acquire);
@@ -291,6 +361,53 @@ impl SharedState {
         drop(pairs);
         self.emit_status();
     }
+
+    /// Recovers from transient `notify` watcher errors where `notify` internally unwatched a root
+    /// even though the directory still exists on disk.
+    fn recover_watcher_paths(&self, err_paths: &[PathBuf], reason: &str) {
+        if !err_paths.is_empty() {
+            let err_keys: HashSet<String> = err_paths.iter().map(|p| normalize_abs_key(p)).collect();
+            let to_reset: Vec<PathBuf> = {
+                let watched = self.watched_paths.lock().expect("watched lock poisoned");
+                watched
+                    .iter()
+                    .filter(|w| {
+                        let wk = normalize_abs_key(w);
+                        err_keys.iter().any(|ek| {
+                            *ek == wk
+                                || ek.strip_prefix(&wk).is_some_and(|r| r.starts_with('/'))
+                                || wk.strip_prefix(ek).is_some_and(|r| r.starts_with('/'))
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            };
+            for path in to_reset {
+                self.unwatch_path_if_active(&path);
+                if path.is_dir() && !self.paused.load(Ordering::Acquire) {
+                    self.watch_path_if_active(&path);
+                }
+            }
+            for p in err_paths {
+                self.unwatch_path_if_active(p);
+                if p.is_dir() && !self.paused.load(Ordering::Acquire) {
+                    let is_enabled_root = self
+                        .pairs
+                        .lock()
+                        .expect("pairs lock poisoned")
+                        .values()
+                        .any(|reg| {
+                            reg.pair.enabled
+                                && normalize_abs_key(&reg.pair.local_path) == normalize_abs_key(p)
+                        });
+                    if is_enabled_root {
+                        self.watch_path_if_active(p);
+                    }
+                }
+            }
+        }
+        self.prune_dead_roots(reason);
+    }
 }
 
 /// Manages event-driven Local Folder Sync pairs with zero idle polling.
@@ -302,19 +419,30 @@ pub struct LocalSyncManager {
 
 impl LocalSyncManager {
     /// Creates a new manager without starting filesystem watching yet.
+    ///
+    /// Seeds `global_ignore_patterns` with [`DEFAULT_LOCAL_SYNC_IGNORE_PATTERNS`] so removing
+    /// any default pattern (e.g. `*.bak`) via [`Self::set_global_ignore_patterns`] takes effect.
     pub fn new(backend: Arc<dyn LocalSyncBackend>, config: LocalSyncConfig) -> Self {
         let (status_tx, status_rx) = watch::channel(LocalSyncStatusSnapshot::default());
+        let initial_globals: Vec<String> = DEFAULT_LOCAL_SYNC_IGNORE_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         Self {
             state: SharedState {
                 backend,
                 config: Arc::new(Mutex::new(config)),
-                global_ignore_patterns: Arc::new(Mutex::new(Vec::new())),
+                global_ignore_patterns: Arc::new(Mutex::new(initial_globals)),
                 pairs: Arc::new(Mutex::new(HashMap::new())),
                 echo: EchoMap::default(),
                 paused: Arc::new(AtomicBool::new(false)),
                 sync_lock: Arc::new(AsyncMutex::new(())),
                 debouncer: Arc::new(Mutex::new(None)),
                 watched_paths: Arc::new(Mutex::new(HashSet::new())),
+                rescan_pending: Arc::new(AtomicBool::new(false)),
+                rescan_running: Arc::new(AtomicBool::new(false)),
+                remote_dirty_pairs: Arc::new(Mutex::new(HashSet::new())),
+                remote_reconcile_running: Arc::new(AtomicBool::new(false)),
                 status_tx,
             },
             rt_handle: Mutex::new(None),
@@ -322,10 +450,21 @@ impl LocalSyncManager {
         }
     }
 
-    /// Validates that `local_path` does not overlap `sync_root` or `data_dir`.
+    /// Validates that `local_path` is an absolute existing directory and does not overlap
+    /// `sync_root` or `data_dir`.
     pub fn validate_pair_path(&self, local_path: &Path) -> Result<()> {
+        self.validate_pair_path_inner(local_path, true)
+    }
+
+    fn validate_pair_path_inner(&self, local_path: &Path, require_existing_dir: bool) -> Result<()> {
         if local_path.as_os_str().is_empty() {
             return Err(TmError::InvalidPath("local sync path cannot be empty".into()));
+        }
+        if !local_path.is_absolute() {
+            return Err(TmError::InvalidPath(format!(
+                "local sync path must be absolute: '{}'",
+                local_path.display()
+            )));
         }
         let cfg = self.state.config.lock().expect("config lock poisoned");
         if !cfg.sync_root.as_os_str().is_empty()
@@ -344,6 +483,13 @@ impl LocalSyncManager {
                 "'{}' overlaps TeleMount data directory '{}'",
                 local_path.display(),
                 cfg.data_dir.display()
+            )));
+        }
+        drop(cfg);
+        if require_existing_dir && !local_path.is_dir() {
+            return Err(TmError::InvalidPath(format!(
+                "local sync path must be an existing directory: '{}'",
+                local_path.display()
             )));
         }
         Ok(())
@@ -390,10 +536,12 @@ impl LocalSyncManager {
 
     /// Sets global ignore patterns merged into every existing and future pair's [`IgnoreMatcher`].
     ///
+    /// Replaces the current global list completely (so removing a default pattern such as `*.bak`
+    /// stops ignoring it), while internal download staging files (`*.tm2dl.tmp`) remain ignored.
     /// Validates all compiled matchers atomically before swapping state.
     pub fn set_global_ignore_patterns(&self, patterns: &[String]) -> Result<()> {
         // Validate standalone global patterns first (catches invalid globs even with zero pairs).
-        let _ = IgnoreMatcher::with_local_sync_defaults(patterns)?;
+        let _ = IgnoreMatcher::new(patterns)?;
 
         let existing_pairs: Vec<(SyncPairId, Vec<String>)> = self
             .state
@@ -426,10 +574,31 @@ impl LocalSyncManager {
         Ok(())
     }
 
-    /// Adds a [`SyncFolderPair`], enforcing loop protection (including against existing pairs) and
-    /// compiling its merged [`IgnoreMatcher`].
+    /// Returns a snapshot of the currently active global ignore patterns.
+    pub fn global_ignore_patterns(&self) -> Vec<String> {
+        self.state
+            .global_ignore_patterns
+            .lock()
+            .expect("global ignore lock poisoned")
+            .clone()
+    }
+
+    /// Adds a [`SyncFolderPair`], enforcing absolute existing-directory + loop protection
+    /// (including against existing pairs) and compiling its merged [`IgnoreMatcher`].
     pub fn add_pair(&self, pair: SyncFolderPair) -> Result<()> {
-        self.validate_pair_path(&pair.local_path)?;
+        self.add_pair_inner(pair, true)
+    }
+
+    /// Registers a persisted [`SyncFolderPair`] loaded from SQLite on startup, enforcing
+    /// absolute path + loop protection while tolerating temporarily unmounted/offline directories.
+    pub fn register_persisted_pair(&self, pair: SyncFolderPair) -> Result<()> {
+        self.add_pair_inner(pair, false)
+    }
+
+    fn add_pair_inner(&self, pair: SyncFolderPair, require_existing_dir: bool) -> Result<()> {
+        // Check absolute + protected overlap first, then pair overlap, then existing-dir check so
+        // loop-overlap errors always report `LoopDetected` even for non-existent nested subpaths.
+        self.validate_pair_path_inner(&pair.local_path, false)?;
         {
             let pairs = self.state.pairs.lock().expect("pairs lock poisoned");
             for existing in pairs.values() {
@@ -443,6 +612,12 @@ impl LocalSyncManager {
                     )));
                 }
             }
+        }
+        if require_existing_dir && !pair.local_path.is_dir() {
+            return Err(TmError::InvalidPath(format!(
+                "local sync path must be an existing directory: '{}'",
+                pair.local_path.display()
+            )));
         }
         let global = self
             .state
@@ -597,7 +772,10 @@ impl LocalSyncManager {
                     if state.paused.load(Ordering::Acquire) {
                         return;
                     }
-                    let raw_paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
+                    let raw_paths = filter_completed_debounced_paths(events);
+                    if raw_paths.is_empty() {
+                        return;
+                    }
                     let st = state.clone();
                     rt.spawn(async move {
                         handle_debounced_batch(&st, &raw_paths).await;
@@ -607,30 +785,14 @@ impl LocalSyncManager {
                     if state.paused.load(Ordering::Acquire) {
                         return;
                     }
-                    let st = state.clone();
-                    rt.spawn(async move {
-                        st.prune_dead_roots("rescan observed missing folder");
-                        let ids: Vec<SyncPairId> = st
-                            .pairs
-                            .lock()
-                            .expect("pairs lock poisoned")
-                            .values()
-                            .filter(|p| p.pair.enabled)
-                            .map(|p| p.pair.pair_id)
-                            .collect();
-                        for id in ids {
-                            if !st.is_pair_active(id) {
-                                break;
-                            }
-                            let _ = reconcile_pair_internal(&st, id).await;
-                        }
-                    });
+                    schedule_coalesced_rescan(&state, &rt);
                 }
                 Ok(_) => {}
                 Err(err) => {
                     let msg = err.to_string();
-                    tracing::warn!(error = %msg, "LocalSync watcher error");
-                    state.prune_dead_roots(&msg);
+                    let err_paths = err.paths.clone();
+                    tracing::warn!(error = %msg, paths = ?err_paths, "LocalSync watcher error");
+                    state.recover_watcher_paths(&err_paths, &msg);
                 }
             }
         })
@@ -713,6 +875,46 @@ impl LocalSyncManager {
         }
         sync_changed_paths_internal(&self.state, pair_id, rel_paths).await
     }
+
+    /// Schedules a debounced background reconciliation for every enabled `Bidirectional` pair
+    /// whose `remote_display_path` overlaps any path in `changed_remote_paths`.
+    ///
+    /// Passing an empty slice (or `"/"` / `""`) schedules all enabled `Bidirectional` pairs.
+    /// Multiple rapid calls are coalesced behind `config.debounce_ms` so bulk remote OpLog pulls
+    /// or `D:\TeleMount` edits trigger a single clean cloud -> local reconcile per affected pair.
+    /// Returns the list of affected pair IDs queued for reconciliation.
+    pub fn notify_remote_paths_changed(&self, changed_remote_paths: &[String]) -> Vec<SyncPairId> {
+        if self.is_paused() {
+            return Vec::new();
+        }
+        let affected = {
+            let pairs = self.state.pairs.lock().expect("pairs lock poisoned");
+            matching_bidirectional_pairs(&pairs, changed_remote_paths)
+        };
+        if affected.is_empty() {
+            return affected;
+        }
+        {
+            let mut dirty = self
+                .state
+                .remote_dirty_pairs
+                .lock()
+                .expect("remote_dirty_pairs lock poisoned");
+            for &id in &affected {
+                dirty.insert(id);
+            }
+        }
+        let maybe_rt = self
+            .rt_handle
+            .lock()
+            .expect("rt_handle lock poisoned")
+            .clone()
+            .or_else(|| Handle::try_current().ok());
+        if let Some(rt) = maybe_rt {
+            schedule_remote_reconcile_worker(&self.state, &rt);
+        }
+        affected
+    }
 }
 
 impl Drop for LocalSyncManager {
@@ -721,11 +923,169 @@ impl Drop for LocalSyncManager {
     }
 }
 
+fn filter_completed_debounced_paths(events: Vec<DebouncedEvent>) -> Vec<PathBuf> {
+    events
+        .into_iter()
+        .filter(|e| e.kind != DebouncedEventKind::AnyContinuous)
+        .map(|e| e.path)
+        .collect()
+}
+
+fn normalize_remote_display_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_matches('/')
+        .to_lowercase()
+}
+
+fn matching_bidirectional_pairs(
+    pairs: &HashMap<SyncPairId, RegisteredPair>,
+    changed_remote_paths: &[String],
+) -> Vec<SyncPairId> {
+    let norm_changed: Vec<String> = changed_remote_paths
+        .iter()
+        .map(|p| normalize_remote_display_path(p))
+        .collect();
+    let match_all = norm_changed.is_empty() || norm_changed.iter().any(|p| p.is_empty());
+
+    let mut out = Vec::new();
+    for reg in pairs.values() {
+        if !reg.pair.enabled || reg.pair.mode != SyncFolderMode::Bidirectional {
+            continue;
+        }
+        if match_all {
+            out.push(reg.pair.pair_id);
+            continue;
+        }
+        let pair_remote = normalize_remote_display_path(&reg.pair.remote_display_path);
+        let overlaps = pair_remote.is_empty()
+            || norm_changed.iter().any(|chg| {
+                *chg == pair_remote
+                    || chg
+                        .strip_prefix(&pair_remote)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                    || pair_remote
+                        .strip_prefix(chg)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+        if overlaps {
+            out.push(reg.pair.pair_id);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn schedule_coalesced_rescan(state: &SharedState, rt: &Handle) {
+    state.rescan_pending.store(true, Ordering::Release);
+    if state
+        .rescan_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let st = state.clone();
+    let rt_clone = rt.clone();
+    rt.spawn(async move {
+        loop {
+            st.rescan_pending.store(false, Ordering::Release);
+            let delay_ms = st.config.lock().expect("config lock poisoned").debounce_ms;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if st.paused.load(Ordering::Acquire) {
+                break;
+            }
+            st.prune_dead_roots("rescan observed missing folder");
+            let ids: Vec<SyncPairId> = st
+                .pairs
+                .lock()
+                .expect("pairs lock poisoned")
+                .values()
+                .filter(|p| p.pair.enabled)
+                .map(|p| p.pair.pair_id)
+                .collect();
+            for id in ids {
+                if !st.is_pair_active(id) {
+                    break;
+                }
+                let _ = reconcile_pair_internal(&st, id).await;
+            }
+            if !st.rescan_pending.swap(false, Ordering::AcqRel) {
+                break;
+            }
+        }
+        st.rescan_running.store(false, Ordering::Release);
+        if st.rescan_pending.load(Ordering::Acquire) && !st.paused.load(Ordering::Acquire) {
+            schedule_coalesced_rescan(&st, &rt_clone);
+        }
+    });
+}
+
+fn schedule_remote_reconcile_worker(state: &SharedState, rt: &Handle) {
+    if state
+        .remote_reconcile_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let st = state.clone();
+    let rt_clone = rt.clone();
+    rt.spawn(async move {
+        loop {
+            let delay_ms = st.config.lock().expect("config lock poisoned").debounce_ms;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if st.paused.load(Ordering::Acquire) {
+                st.remote_dirty_pairs
+                    .lock()
+                    .expect("remote_dirty_pairs lock poisoned")
+                    .clear();
+                break;
+            }
+            let batch: Vec<SyncPairId> = {
+                let mut dirty = st
+                    .remote_dirty_pairs
+                    .lock()
+                    .expect("remote_dirty_pairs lock poisoned");
+                dirty.drain().collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for id in batch {
+                if !st.is_pair_active(id) {
+                    continue;
+                }
+                if let Err(err) = reconcile_pair_internal(&st, id).await {
+                    tracing::warn!(%id, error = %err, "remote-triggered bidirectional reconcile failed");
+                }
+            }
+            let more = !st
+                .remote_dirty_pairs
+                .lock()
+                .expect("remote_dirty_pairs lock poisoned")
+                .is_empty();
+            if !more {
+                break;
+            }
+        }
+        st.remote_reconcile_running.store(false, Ordering::Release);
+        let has_more = !st
+            .remote_dirty_pairs
+            .lock()
+            .expect("remote_dirty_pairs lock poisoned")
+            .is_empty();
+        if has_more && !st.paused.load(Ordering::Acquire) {
+            schedule_remote_reconcile_worker(&st, &rt_clone);
+        }
+    });
+}
+
 fn build_merged_ignore(global: &[String], pair: &[String]) -> Result<IgnoreMatcher> {
-    let mut combined = Vec::with_capacity(global.len() + pair.len());
+    let mut combined = Vec::with_capacity(global.len() + pair.len() + 1);
     combined.extend(global.iter().cloned());
     combined.extend(pair.iter().cloned());
-    IgnoreMatcher::with_local_sync_defaults(&combined)
+    combined.push(INTERNAL_DOWNLOAD_TMP_PATTERN.to_string());
+    IgnoreMatcher::new(&combined)
 }
 
 async fn handle_debounced_batch(state: &SharedState, raw_paths: &[PathBuf]) {
@@ -795,6 +1155,19 @@ fn verify_local_root(state: &SharedState, pair: &SyncFolderPair) -> Result<()> {
             state.unwatch_path_if_active(&pair.local_path);
             Err(TmError::Io(err))
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSyncOutcome {
+    Deleted,
+    Surviving,
+}
+
+fn remote_rel_with_meta_name(rel: &str, remote_name: &str) -> String {
+    match rel.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{remote_name}"),
+        None => remote_name.to_string(),
     }
 }
 
@@ -919,10 +1292,9 @@ async fn sync_changed_paths_internal(
     }
     ordered_creates.sort_by_key(|(k, _)| (k.matches('/').count(), k.len()));
 
+    // Populate `protected_dirs` strictly from entries that actually survive (never pre-populate
+    // from keys deferred to `pending_deletes`, so nested folder trees delete in a single pass).
     let mut protected_dirs: HashSet<String> = HashSet::new();
-    for k in work_locals.keys() {
-        mark_ancestors(k, &mut protected_dirs);
-    }
 
     for (key, rel) in ordered_creates {
         if !state.is_pair_active(pair_id) {
@@ -933,6 +1305,7 @@ async fn sync_changed_paths_internal(
             Ok(m) => m,
             Err(err) => {
                 report.errors.push(format!("{rel}: {err}"));
+                mark_ancestors(&key, &mut protected_dirs);
                 continue;
             }
         };
@@ -943,24 +1316,33 @@ async fn sync_changed_paths_internal(
             pending_deletes.push((key, rel));
             continue;
         }
-        if let Err(err) = sync_single_path(
+        let remote_with_rel = remote
+            .as_ref()
+            .map(|r| (remote_rel_with_meta_name(&rel, &r.name), r.clone()));
+        match sync_single_path(
             state,
             &pair,
             &device_name,
             &key,
             &rel,
             local,
-            remote.as_ref().map(|r| (rel.as_str(), r.clone())),
+            remote_with_rel.as_ref().map(|(r, m)| (r.as_str(), m.clone())),
             base,
             &mut baseline,
             &protected_dirs,
+            true,
             &mut report,
         )
         .await
         {
-            report.errors.push(format!("{rel}: {err}"));
-        } else if local.is_some() || remote.is_some() {
-            mark_ancestors(&key, &mut protected_dirs);
+            Ok(PathSyncOutcome::Surviving) => {
+                mark_ancestors(&key, &mut protected_dirs);
+            }
+            Ok(PathSyncOutcome::Deleted) => {}
+            Err(err) => {
+                report.errors.push(format!("{rel}: {err}"));
+                mark_ancestors(&key, &mut protected_dirs);
+            }
         }
     }
 
@@ -974,26 +1356,38 @@ async fn sync_changed_paths_internal(
             Ok(m) => m,
             Err(err) => {
                 report.errors.push(format!("{rel}: {err}"));
+                mark_ancestors(&key, &mut protected_dirs);
                 continue;
             }
         };
         let base = baseline.get(&key).cloned();
-        if let Err(err) = sync_single_path(
+        let remote_with_rel = remote
+            .as_ref()
+            .map(|r| (remote_rel_with_meta_name(&rel, &r.name), r.clone()));
+        match sync_single_path(
             state,
             &pair,
             &device_name,
             &key,
             &rel,
             local,
-            remote.map(|r| (rel.as_str(), r)),
+            remote_with_rel.as_ref().map(|(r, m)| (r.as_str(), m.clone())),
             base,
             &mut baseline,
             &protected_dirs,
+            true,
             &mut report,
         )
         .await
         {
-            report.errors.push(format!("{rel}: {err}"));
+            Ok(PathSyncOutcome::Surviving) => {
+                mark_ancestors(&key, &mut protected_dirs);
+            }
+            Ok(PathSyncOutcome::Deleted) => {}
+            Err(err) => {
+                report.errors.push(format!("{rel}: {err}"));
+                mark_ancestors(&key, &mut protected_dirs);
+            }
         }
     }
 
@@ -1088,14 +1482,10 @@ async fn reconcile_pair_internal(
     }
     ordered_creates.sort_by_key(|k| (k.matches('/').count(), k.len()));
 
-    // Track directories that must not be deleted in pass 2 (have live or pass-1 created children).
+    // Track directories that must not be deleted in pass 2 ONLY from pass-1 surviving entries
+    // and pass-2 entries that survive deletion (conflict re-upload/download, error, or non-empty dir).
+    // Never pre-populate from all local/remote keys, so nested folder trees delete in 1 pass.
     let mut protected_dirs: HashSet<String> = HashSet::new();
-    for k in local_map.keys() {
-        mark_ancestors(k, &mut protected_dirs);
-    }
-    for k in remote_map.keys() {
-        mark_ancestors(k, &mut protected_dirs);
-    }
 
     // Pass 1: creates/updates shallowest-first; defer 2-way potential deletions to pass 2.
     let mut pending_side_deletes: Vec<String> = Vec::new();
@@ -1127,9 +1517,8 @@ async fn reconcile_pair_internal(
             .unwrap_or_else(|| key.clone());
         let local_entry = local_pair.map(|(_, e)| e);
         let remote_arg = remote_pair;
-        let had_side = local_entry.is_some() || remote_arg.is_some();
 
-        if let Err(err) = sync_single_path(
+        match sync_single_path(
             state,
             &pair,
             &device_name,
@@ -1140,13 +1529,19 @@ async fn reconcile_pair_internal(
             base,
             &mut baseline,
             &protected_dirs,
+            false,
             &mut report,
         )
         .await
         {
-            report.errors.push(format!("{canonical_rel}: {err}"));
-        } else if had_side {
-            mark_ancestors(&key, &mut protected_dirs);
+            Ok(PathSyncOutcome::Surviving) => {
+                mark_ancestors(&key, &mut protected_dirs);
+            }
+            Ok(PathSyncOutcome::Deleted) => {}
+            Err(err) => {
+                report.errors.push(format!("{canonical_rel}: {err}"));
+                mark_ancestors(&key, &mut protected_dirs);
+            }
         }
     }
 
@@ -1168,7 +1563,7 @@ async fn reconcile_pair_internal(
         let local_entry = local_pair.map(|(_, e)| e);
         let remote_arg = remote_pair;
 
-        if let Err(err) = sync_single_path(
+        match sync_single_path(
             state,
             &pair,
             &device_name,
@@ -1179,11 +1574,19 @@ async fn reconcile_pair_internal(
             base,
             &mut baseline,
             &protected_dirs,
+            false,
             &mut report,
         )
         .await
         {
-            report.errors.push(format!("{canonical_rel}: {err}"));
+            Ok(PathSyncOutcome::Surviving) => {
+                mark_ancestors(&key, &mut protected_dirs);
+            }
+            Ok(PathSyncOutcome::Deleted) => {}
+            Err(err) => {
+                report.errors.push(format!("{canonical_rel}: {err}"));
+                mark_ancestors(&key, &mut protected_dirs);
+            }
         }
     }
 
@@ -1205,12 +1608,91 @@ async fn reconcile_pair_internal(
 
 #[inline]
 fn is_local_changed(base: &SyncEntryState, loc: &LocalFsEntry) -> bool {
-    base.local_size != loc.size || (base.local_mtime_ms - loc.mtime_ms).abs() > MTIME_TOLERANCE_MS
+    base.local_size != loc.size || base.local_mtime_ms != loc.mtime_ms
 }
 
 #[inline]
 fn is_remote_changed(base: &SyncEntryState, rem: &RemoteEntryMeta) -> bool {
-    base.remote_size != rem.size || (base.remote_mtime_ms - rem.mtime_ms).abs() > MTIME_TOLERANCE_MS
+    if base.remote_size != rem.size || base.remote_mtime_ms != rem.mtime_ms {
+        return true;
+    }
+    if base.remote_node_id != Some(rem.node_id) {
+        return true;
+    }
+    if let (Some(bh), Some(rh)) = (base.remote_hash, rem.content_hash)
+        && bh != rh
+    {
+        return true;
+    }
+    false
+}
+
+/// Propagates case-only renames between local disk and remote catalog when `rel` and `remote_rel`
+/// differ only in casing, returning the winning canonical relative path.
+async fn propagate_case_only_rename<'a>(
+    state: &SharedState,
+    pair: &SyncFolderPair,
+    local_rel: &'a str,
+    remote_rel: &'a str,
+    baseline_rel: &str,
+) -> Result<&'a str> {
+    if local_rel == remote_rel {
+        return Ok(local_rel);
+    }
+    if local_rel != baseline_rel {
+        // Local renamed casing (or both changed -> local wins): propagate to remote.
+        state
+            .backend
+            .rename_remote(pair.remote_root_node_id, remote_rel, local_rel)
+            .await?;
+        Ok(local_rel)
+    } else {
+        // Remote renamed casing: propagate locally via echo-suppressed in-place rename.
+        let local_abs = join_rel_path(&pair.local_path, local_rel)?;
+        let remote_abs = join_rel_path(&pair.local_path, remote_rel)?;
+        let grace = state.echo_grace();
+        let _parent_guard = state.suppress_immediate_parent(&pair.local_path, &local_abs, grace);
+        let _echo_old = state.echo.suppress(&local_abs, grace);
+        let _echo_new = state.echo.suppress(&remote_abs, grace);
+        std::fs::rename(&local_abs, &remote_abs)?;
+        Ok(remote_rel)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_conflict_record(
+    state: &SharedState,
+    pair: &SyncFolderPair,
+    device_name: &str,
+    rel_path: &str,
+    kind: LocalSyncConflictKind,
+    node_id: Option<tm_core::NodeId>,
+    conflict_copy_node_id: Option<tm_core::NodeId>,
+    conflict_copy_rel_path: Option<String>,
+    local_won: bool,
+    detail: String,
+) {
+    let record = LocalSyncConflictRecord {
+        pair_id: pair.pair_id,
+        root_node_id: pair.remote_root_node_id,
+        rel_path: rel_path.to_string(),
+        kind,
+        node_id,
+        conflict_copy_node_id,
+        conflict_copy_rel_path,
+        local_won,
+        device_name: device_name.to_string(),
+        detail,
+        detected_at: now_unix_ms(),
+    };
+    if let Err(err) = state.backend.record_conflict(record).await {
+        tracing::warn!(
+            pair_id = %pair.pair_id,
+            rel_path = %rel_path,
+            error = %err,
+            "LocalSyncBackend::record_conflict failed"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,8 +1707,9 @@ async fn sync_single_path(
     base: Option<SyncEntryState>,
     baseline: &mut HashMap<String, SyncEntryState>,
     protected_dirs: &HashSet<String>,
+    from_watcher: bool,
     report: &mut ReconcileReport,
-) -> Result<()> {
+) -> Result<PathSyncOutcome> {
     let abs = join_rel_path(&pair.local_path, rel)?;
 
     match pair.mode {
@@ -1238,43 +1721,94 @@ async fn sync_single_path(
                     baseline.remove(rel_key);
                     let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
                 }
-                return Ok(());
+                return Ok(PathSyncOutcome::Deleted);
             };
             if let Some((_, ref rem)) = remote
                 && loc.is_dir != rem.is_dir
             {
-                report.conflicts = report.conflicts.saturating_add(1);
-                return Err(TmError::Conflict(format!(
+                let detail = format!(
                     "type mismatch on '{rel}': local is_dir={}, remote is_dir={}",
                     loc.is_dir, rem.is_dir
-                )));
+                );
+                report.conflicts = report.conflicts.saturating_add(1);
+                emit_conflict_record(
+                    state,
+                    pair,
+                    device_name,
+                    rel,
+                    LocalSyncConflictKind::TypeMismatch,
+                    Some(rem.node_id),
+                    None,
+                    None,
+                    false,
+                    detail.clone(),
+                )
+                .await;
+                return Err(TmError::Conflict(detail));
             }
             if loc.is_dir {
-                if remote.is_none() {
+                if let Some((remote_rel, rem)) = remote {
+                    if remote_rel != rel {
+                        state
+                            .backend
+                            .rename_remote(pair.remote_root_node_id, remote_rel, rel)
+                            .await?;
+                        if let Some(b) = &base
+                            && b.rel_path != rel
+                        {
+                            let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
+                        }
+                        let entry = make_entry(pair.pair_id, rel, &loc, &rem);
+                        state.backend.save_entry(entry.clone()).await?;
+                        baseline.insert(rel_key.to_string(), entry);
+                    }
+                } else {
                     let meta = state.backend.mkdir(pair.remote_root_node_id, rel).await?;
                     report.created_dirs = report.created_dirs.saturating_add(1);
                     let entry = make_entry(pair.pair_id, rel, &loc, &meta);
                     state.backend.save_entry(entry.clone()).await?;
                     baseline.insert(rel_key.to_string(), entry);
                 }
-                return Ok(());
+                return Ok(PathSyncOutcome::Surviving);
             }
-            let local_changed = match (&base, &remote) {
+            if let Some((remote_rel, _)) = &remote
+                && *remote_rel != rel
+            {
+                state
+                    .backend
+                    .rename_remote(pair.remote_root_node_id, remote_rel, rel)
+                    .await?;
+                if let Some(b) = &base
+                    && b.rel_path != rel
+                {
+                    let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
+                }
+            }
+            let mut local_changed = match (&base, &remote) {
                 (Some(b), Some(_)) => is_local_changed(b, &loc),
                 (_, None) => true,
                 (None, Some((_, r))) => {
                     r.size != loc.size || (r.mtime_ms - loc.mtime_ms).abs() > MTIME_TOLERANCE_MS
                 }
             };
+            if !local_changed
+                && from_watcher
+                && let Some(b) = &base
+                && let Some(base_hash) = b.local_hash.or(b.remote_hash)
+                && let Ok(Some(loc_hash)) = state.backend.hash_local_file(&abs).await
+                && loc_hash != base_hash
+            {
+                local_changed = true;
+            }
             if !local_changed {
-                if base.is_none()
-                    && let Some((_, r)) = remote
+                if let Some((remote_rel, r)) = remote
+                    && (base.is_none() || base.as_ref().is_some_and(|b| b.rel_path != rel) || remote_rel != rel)
                 {
                     let entry = make_entry(pair.pair_id, rel, &loc, &r);
                     state.backend.save_entry(entry.clone()).await?;
                     baseline.insert(rel_key.to_string(), entry);
                 }
-                return Ok(());
+                return Ok(PathSyncOutcome::Surviving);
             }
             let _ = upload_and_record(
                 state,
@@ -1287,35 +1821,69 @@ async fn sync_single_path(
                 report,
             )
             .await?;
-            Ok(())
+            Ok(PathSyncOutcome::Surviving)
         }
 
         SyncFolderMode::Bidirectional => match (local, remote, base) {
             // Both sides exist + baseline exists: 3-way merge.
             (Some(loc), Some((remote_rel, rem)), Some(b)) => {
                 if loc.is_dir != rem.is_dir {
-                    report.conflicts = report.conflicts.saturating_add(1);
-                    return Err(TmError::Conflict(format!(
+                    let detail = format!(
                         "type mismatch on '{rel}': local is_dir={}, remote is_dir={}",
                         loc.is_dir, rem.is_dir
-                    )));
+                    );
+                    report.conflicts = report.conflicts.saturating_add(1);
+                    emit_conflict_record(
+                        state,
+                        pair,
+                        device_name,
+                        rel,
+                        LocalSyncConflictKind::TypeMismatch,
+                        Some(rem.node_id),
+                        None,
+                        None,
+                        false,
+                        detail.clone(),
+                    )
+                    .await;
+                    return Err(TmError::Conflict(detail));
                 }
                 if loc.is_dir && rem.is_dir {
-                    if b.rel_path != rel {
-                        let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
-                        let entry = make_entry(pair.pair_id, rel, &loc, &rem);
+                    if b.rel_path != rel || b.rel_path != remote_rel || rel != remote_rel {
+                        let canonical =
+                            propagate_case_only_rename(state, pair, rel, remote_rel, &b.rel_path)
+                                .await?;
+                        if b.rel_path != canonical {
+                            let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
+                        }
+                        let entry = make_entry(pair.pair_id, canonical, &loc, &rem);
                         state.backend.save_entry(entry.clone()).await?;
                         baseline.insert(rel_key.to_string(), entry);
                     }
-                    return Ok(());
+                    return Ok(PathSyncOutcome::Surviving);
                 }
-                let local_changed = is_local_changed(&b, &loc);
+                let mut local_changed = is_local_changed(&b, &loc);
+                if !local_changed
+                    && from_watcher
+                    && let Some(base_hash) = b.local_hash.or(b.remote_hash)
+                    && let Ok(Some(loc_hash)) = state.backend.hash_local_file(&abs).await
+                    && loc_hash != base_hash
+                {
+                    local_changed = true;
+                }
                 let remote_changed = is_remote_changed(&b, &rem);
                 match (local_changed, remote_changed) {
                     (false, false) => {
-                        // Preserve casing-only renames in baseline without deleting either side.
-                        if b.rel_path != rel || b.rel_path != remote_rel {
-                            let canonical = if rel != b.rel_path { rel } else { remote_rel };
+                        // Propagate case-only renames across both sides without deleting either side.
+                        if b.rel_path != rel || b.rel_path != remote_rel || rel != remote_rel {
+                            let canonical = propagate_case_only_rename(
+                                state,
+                                pair,
+                                rel,
+                                remote_rel,
+                                &b.rel_path,
+                            )
+                            .await?;
                             if b.rel_path != canonical {
                                 let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
                             }
@@ -1323,9 +1891,15 @@ async fn sync_single_path(
                             state.backend.save_entry(entry.clone()).await?;
                             baseline.insert(rel_key.to_string(), entry);
                         }
-                        Ok(())
+                        Ok(PathSyncOutcome::Surviving)
                     }
                     (true, false) => {
+                        if remote_rel != rel {
+                            state
+                                .backend
+                                .rename_remote(pair.remote_root_node_id, remote_rel, rel)
+                                .await?;
+                        }
                         if b.rel_path != rel {
                             let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
                         }
@@ -1340,9 +1914,18 @@ async fn sync_single_path(
                             report,
                         )
                         .await?;
-                        Ok(())
+                        Ok(PathSyncOutcome::Surviving)
                     }
                     (false, true) => {
+                        if rel != remote_rel {
+                            let remote_abs = join_rel_path(&pair.local_path, remote_rel)?;
+                            let grace = state.echo_grace();
+                            let _parent_guard =
+                                state.suppress_immediate_parent(&pair.local_path, &abs, grace);
+                            let _echo_old = state.echo.suppress(&abs, grace);
+                            let _echo_new = state.echo.suppress(&remote_abs, grace);
+                            let _ = std::fs::rename(&abs, &remote_abs);
+                        }
                         if b.rel_path != remote_rel {
                             let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
                         }
@@ -1357,9 +1940,37 @@ async fn sync_single_path(
                             baseline,
                             report,
                         )
-                        .await
+                        .await?;
+                        Ok(PathSyncOutcome::Surviving)
                     }
                     (true, true) => {
+                        // Content-hash dedup before creating a conflict copy when both sides
+                        // independently wrote identical bytes with different timestamps.
+                        let mut same_content = false;
+                        if loc.size == rem.size
+                            && let Some(rem_hash) = rem.content_hash
+                            && let Ok(Some(loc_hash)) = state.backend.hash_local_file(&abs).await
+                            && loc_hash == rem_hash
+                        {
+                            same_content = true;
+                        }
+                        if same_content {
+                            let canonical = propagate_case_only_rename(
+                                state,
+                                pair,
+                                rel,
+                                remote_rel,
+                                &b.rel_path,
+                            )
+                            .await?;
+                            if b.rel_path != canonical {
+                                let _ = state.backend.delete_entry(pair.pair_id, &b.rel_path).await;
+                            }
+                            let entry = make_entry(pair.pair_id, canonical, &loc, &rem);
+                            state.backend.save_entry(entry.clone()).await?;
+                            baseline.insert(rel_key.to_string(), entry);
+                            return Ok(PathSyncOutcome::Surviving);
+                        }
                         resolve_file_conflict(
                             state,
                             pair,
@@ -1372,7 +1983,8 @@ async fn sync_single_path(
                             baseline,
                             report,
                         )
-                        .await
+                        .await?;
+                        Ok(PathSyncOutcome::Surviving)
                     }
                 }
             }
@@ -1380,17 +1992,31 @@ async fn sync_single_path(
             // Both sides exist with NO baseline (initial sync of pre-existing trees).
             (Some(loc), Some((_, rem)), None) => {
                 if loc.is_dir != rem.is_dir {
-                    report.conflicts = report.conflicts.saturating_add(1);
-                    return Err(TmError::Conflict(format!(
+                    let detail = format!(
                         "type mismatch on '{rel}': local is_dir={}, remote is_dir={}",
                         loc.is_dir, rem.is_dir
-                    )));
+                    );
+                    report.conflicts = report.conflicts.saturating_add(1);
+                    emit_conflict_record(
+                        state,
+                        pair,
+                        device_name,
+                        rel,
+                        LocalSyncConflictKind::TypeMismatch,
+                        Some(rem.node_id),
+                        None,
+                        None,
+                        false,
+                        detail.clone(),
+                    )
+                    .await;
+                    return Err(TmError::Conflict(detail));
                 }
                 if loc.is_dir && rem.is_dir {
                     let entry = make_entry(pair.pair_id, rel, &loc, &rem);
                     state.backend.save_entry(entry.clone()).await?;
                     baseline.insert(rel_key.to_string(), entry);
-                    return Ok(());
+                    return Ok(PathSyncOutcome::Surviving);
                 }
                 let mtime_close = (loc.mtime_ms - rem.mtime_ms).abs() <= MTIME_TOLERANCE_MS;
                 let mut same_file = loc.size == rem.size && mtime_close;
@@ -1406,7 +2032,7 @@ async fn sync_single_path(
                     let entry = make_entry(pair.pair_id, rel, &loc, &rem);
                     state.backend.save_entry(entry.clone()).await?;
                     baseline.insert(rel_key.to_string(), entry);
-                    Ok(())
+                    Ok(PathSyncOutcome::Surviving)
                 } else {
                     resolve_file_conflict(
                         state,
@@ -1420,7 +2046,8 @@ async fn sync_single_path(
                         baseline,
                         report,
                     )
-                    .await
+                    .await?;
+                    Ok(PathSyncOutcome::Surviving)
                 }
             }
 
@@ -1428,7 +2055,7 @@ async fn sync_single_path(
             (Some(loc), None, Some(b)) => {
                 if !loc.is_dir && is_local_changed(&b, &loc) {
                     // Delete-vs-modify conflict: preserve unsynced local edit by re-uploading.
-                    let _ = upload_and_record(
+                    let meta = upload_and_record(
                         state,
                         pair,
                         rel_key,
@@ -1440,11 +2067,26 @@ async fn sync_single_path(
                     )
                     .await?;
                     report.conflicts = report.conflicts.saturating_add(1);
-                    return Ok(());
+                    emit_conflict_record(
+                        state,
+                        pair,
+                        device_name,
+                        rel,
+                        LocalSyncConflictKind::DeleteVsModify,
+                        Some(meta.node_id),
+                        None,
+                        None,
+                        true,
+                        format!(
+                            "remote deleted '{rel}' while modified locally; preserved local version"
+                        ),
+                    )
+                    .await;
+                    return Ok(PathSyncOutcome::Surviving);
                 }
                 if loc.is_dir {
                     if protected_dirs.contains(rel_key) {
-                        return Ok(());
+                        return Ok(PathSyncOutcome::Surviving);
                     }
                     // Never use remove_dir_all: leave any unsynced or ignored local files intact.
                     match std::fs::read_dir(&abs) {
@@ -1452,37 +2094,44 @@ async fn sync_single_path(
                             if rd.next().is_some() {
                                 baseline.remove(rel_key);
                                 state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
-                                return Ok(());
+                                return Ok(PathSyncOutcome::Surviving);
                             }
                         }
                         Err(err) if err.kind() == ErrorKind::NotFound => {
                             baseline.remove(rel_key);
                             state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
-                            return Ok(());
+                            return Ok(PathSyncOutcome::Deleted);
                         }
                         Err(err) => return Err(TmError::Io(err)),
                     }
-                    let _echo = state.echo.suppress(&abs, LOCAL_ECHO_GRACE);
+                    let grace = state.echo_grace();
+                    let _parent_guard =
+                        state.suppress_immediate_parent(&pair.local_path, &abs, grace);
+                    let _echo = state.echo.suppress(&abs, grace);
                     match std::fs::remove_dir(&abs) {
                         Ok(()) => {
                             report.deleted_local = report.deleted_local.saturating_add(1);
                             baseline.remove(rel_key);
                             state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
+                            return Ok(PathSyncOutcome::Deleted);
                         }
                         Err(err) if err.kind() == ErrorKind::NotFound => {
                             baseline.remove(rel_key);
                             state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
+                            return Ok(PathSyncOutcome::Deleted);
                         }
                         Err(err) if err.kind() == ErrorKind::DirectoryNotEmpty => {
                             baseline.remove(rel_key);
                             state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
+                            return Ok(PathSyncOutcome::Surviving);
                         }
                         Err(err) => return Err(TmError::Io(err)),
                     }
-                    return Ok(());
                 }
 
-                let _echo = state.echo.suppress(&abs, LOCAL_ECHO_GRACE);
+                let grace = state.echo_grace();
+                let _parent_guard = state.suppress_immediate_parent(&pair.local_path, &abs, grace);
+                let _echo = state.echo.suppress(&abs, grace);
                 match std::fs::remove_file(&abs) {
                     Ok(()) => {
                         report.deleted_local = report.deleted_local.saturating_add(1);
@@ -1492,7 +2141,7 @@ async fn sync_single_path(
                 }
                 baseline.remove(rel_key);
                 state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
-                Ok(())
+                Ok(PathSyncOutcome::Deleted)
             }
 
             // Local only, brand new -> upload / mkdir.
@@ -1503,7 +2152,7 @@ async fn sync_single_path(
                     let entry = make_entry(pair.pair_id, rel, &loc, &meta);
                     state.backend.save_entry(entry.clone()).await?;
                     baseline.insert(rel_key.to_string(), entry);
-                    Ok(())
+                    Ok(PathSyncOutcome::Surviving)
                 } else {
                     let _ = upload_and_record(
                         state,
@@ -1516,7 +2165,7 @@ async fn sync_single_path(
                         report,
                     )
                     .await?;
-                    Ok(())
+                    Ok(PathSyncOutcome::Surviving)
                 }
             }
 
@@ -1537,18 +2186,33 @@ async fn sync_single_path(
                     )
                     .await?;
                     report.conflicts = report.conflicts.saturating_add(1);
-                    return Ok(());
+                    emit_conflict_record(
+                        state,
+                        pair,
+                        device_name,
+                        remote_rel,
+                        LocalSyncConflictKind::DeleteVsModify,
+                        Some(rem.node_id),
+                        None,
+                        None,
+                        false,
+                        format!(
+                            "local deleted '{remote_rel}' while modified remotely; restored remote version"
+                        ),
+                    )
+                    .await;
+                    return Ok(PathSyncOutcome::Surviving);
                 }
                 if rem.is_dir {
                     if protected_dirs.contains(rel_key) {
-                        return Ok(());
+                        return Ok(PathSyncOutcome::Surviving);
                     }
                     let live_children = state
                         .backend
                         .list_dir(pair.remote_root_node_id, remote_rel)
                         .await?;
                     if !live_children.is_empty() {
-                        return Ok(());
+                        return Ok(PathSyncOutcome::Surviving);
                     }
                 }
                 state
@@ -1558,14 +2222,20 @@ async fn sync_single_path(
                 report.deleted_remote = report.deleted_remote.saturating_add(1);
                 baseline.remove(rel_key);
                 state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
-                Ok(())
+                Ok(PathSyncOutcome::Deleted)
             }
 
             // Remote only, brand new -> download / create local dir.
             (None, Some((remote_rel, rem)), None) => {
                 let remote_abs = join_rel_path(&pair.local_path, remote_rel)?;
                 if rem.is_dir {
-                    let _echo = state.echo.suppress(&remote_abs, LOCAL_ECHO_GRACE);
+                    let grace = state.echo_grace();
+                    let _parent_guards = state.suppress_parent_and_create_dirs(
+                        &pair.local_path,
+                        &remote_abs,
+                        grace,
+                    )?;
+                    let _echo = state.echo.suppress(&remote_abs, grace);
                     std::fs::create_dir_all(&remote_abs)?;
                     let loc = read_local_meta(&remote_abs)?.unwrap_or(LocalFsEntry {
                         is_dir: true,
@@ -1576,7 +2246,7 @@ async fn sync_single_path(
                     let entry = make_entry(pair.pair_id, remote_rel, &loc, &rem);
                     state.backend.save_entry(entry.clone()).await?;
                     baseline.insert(rel_key.to_string(), entry);
-                    Ok(())
+                    Ok(PathSyncOutcome::Surviving)
                 } else {
                     download_and_record(
                         state,
@@ -1588,16 +2258,18 @@ async fn sync_single_path(
                         baseline,
                         report,
                     )
-                    .await
+                    .await?;
+                    Ok(PathSyncOutcome::Surviving)
                 }
             }
 
             // Neither exists -> clear stale baseline entry.
             (None, None, Some(b)) => {
                 baseline.remove(rel_key);
-                state.backend.delete_entry(pair.pair_id, &b.rel_path).await
+                state.backend.delete_entry(pair.pair_id, &b.rel_path).await?;
+                Ok(PathSyncOutcome::Deleted)
             }
-            (None, None, None) => Ok(()),
+            (None, None, None) => Ok(PathSyncOutcome::Deleted),
         },
     }
 }
@@ -1638,15 +2310,15 @@ async fn download_and_record(
     baseline: &mut HashMap<String, SyncEntryState>,
     report: &mut ReconcileReport,
 ) -> Result<()> {
-    if let Some(parent) = abs.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _echo = state.echo.suppress(abs, LOCAL_ECHO_GRACE);
+    let grace = state.echo_grace();
+    let _parent_guards = state.suppress_parent_and_create_dirs(&pair.local_path, abs, grace)?;
+    let _echo = state.echo.suppress(abs, grace);
     state
         .backend
         .download_file(pair.remote_root_node_id, rel, abs)
         .await?;
     drop(_echo);
+    drop(_parent_guards);
     report.downloaded = report.downloaded.saturating_add(1);
     let loc = read_local_meta(abs)?.unwrap_or(LocalFsEntry {
         is_dir: false,
@@ -1731,19 +2403,20 @@ async fn resolve_file_conflict(
     let (conflict_rel, conflict_abs) =
         pick_unique_conflict_rel(state, pair, rel, device_name, baseline).await?;
     let conflict_key = normalize_rel_key(&conflict_rel);
+    let grace = state.echo_grace();
 
-    if let Some(parent) = conflict_abs.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let _parent_guards =
+        state.suppress_parent_and_create_dirs(&pair.local_path, &conflict_abs, grace)?;
+    // Keep `_echo` alive across BOTH conflict file creation AND `upload_file_with_dedup`.
+    let _echo = state.echo.suppress(&conflict_abs, grace);
 
-    if loc.mtime_ms >= rem.mtime_ms {
+    let local_won = loc.mtime_ms >= rem.mtime_ms;
+    let (primary_node_id, conflict_copy_node_id) = if local_won {
         // Local wins original name; preserve remote copy under conflict filename on both sides.
-        let _echo = state.echo.suppress(&conflict_abs, LOCAL_ECHO_GRACE);
         state
             .backend
             .download_file(pair.remote_root_node_id, rel, &conflict_abs)
             .await?;
-        drop(_echo);
         let c_loc = read_local_meta(&conflict_abs)?.unwrap_or(LocalFsEntry {
             is_dir: false,
             size: rem.size,
@@ -1766,12 +2439,12 @@ async fn resolve_file_conflict(
         state.backend.save_entry(c_entry.clone()).await?;
         baseline.insert(conflict_key, c_entry);
 
-        let _ = upload_and_record(state, pair, rel_key, rel, abs, loc, baseline, report).await?;
+        let primary_meta =
+            upload_and_record(state, pair, rel_key, rel, abs, loc, baseline, report).await?;
+        (primary_meta.node_id, c_meta.node_id)
     } else {
         // Remote wins original name; preserve local copy under conflict filename on both sides.
-        let _echo = state.echo.suppress(&conflict_abs, LOCAL_ECHO_GRACE);
         std::fs::copy(abs, &conflict_abs)?;
-        drop(_echo);
         let c_loc = read_local_meta(&conflict_abs)?.unwrap_or(LocalFsEntry {
             is_dir: false,
             size: loc.size,
@@ -1795,9 +2468,25 @@ async fn resolve_file_conflict(
         baseline.insert(conflict_key, c_entry);
 
         download_and_record(state, pair, rel_key, rel, abs, rem, baseline, report).await?;
-    }
+        (rem.node_id, c_meta.node_id)
+    };
+    drop(_echo);
+    drop(_parent_guards);
 
     report.conflicts = report.conflicts.saturating_add(1);
+    emit_conflict_record(
+        state,
+        pair,
+        device_name,
+        rel,
+        LocalSyncConflictKind::ModifyVsModify,
+        Some(primary_node_id),
+        Some(conflict_copy_node_id),
+        Some(conflict_rel.clone()),
+        local_won,
+        format!("concurrent edit on '{rel}'; preserved conflict copy '{conflict_rel}'"),
+    )
+    .await;
     Ok(())
 }
 
@@ -2161,6 +2850,8 @@ mod tests {
         files: Mutex<HashMap<(NodeId, String), RemoteNode>>,
         entries: Mutex<HashMap<(SyncPairId, String), SyncEntryState>>,
         known_hashes: Mutex<HashSet<[u8; 32]>>,
+        conflicts: Mutex<Vec<LocalSyncConflictRecord>>,
+        renames: Mutex<Vec<(String, String)>>,
         fail_load_entries: AtomicBool,
         use_content_hash: AtomicBool,
     }
@@ -2460,6 +3151,32 @@ mod tests {
                 .remove(&(pair_id, normalize_rel_key(rel)));
             Box::pin(async { Ok(()) })
         }
+
+        fn record_conflict(&self, conflict: LocalSyncConflictRecord) -> BoxFuture<Result<()>> {
+            self.conflicts.lock().unwrap().push(conflict);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rename_remote(
+            &self,
+            root: NodeId,
+            old_rel: &str,
+            new_rel: &str,
+        ) -> BoxFuture<Result<()>> {
+            self.renames
+                .lock()
+                .unwrap()
+                .push((old_rel.to_string(), new_rel.to_string()));
+            let mut guard = self.files.lock().unwrap();
+            let old_key = normalize_rel_key(old_rel);
+            let new_key = normalize_rel_key(new_rel);
+            if let Some(mut node) = guard.remove(&(root, old_key)) {
+                node.rel_path = new_rel.to_string();
+                node.meta.name = new_rel.rsplit('/').next().unwrap_or(new_rel).to_string();
+                guard.insert((root, new_key), node);
+            }
+            Box::pin(async { Ok(()) })
+        }
     }
 
     fn mk_pair(local_path: &Path, mode: SyncFolderMode, extra_ignore: Vec<String>) -> SyncFolderPair {
@@ -2742,12 +3459,14 @@ mod tests {
         assert!(mgr.reconcile_now().await.is_err());
         backend.fail_load_entries.store(false, Ordering::Release);
 
-        // Missing local root must NOT wipe remote files.
+        // Missing local root (deleted/unplugged after registration) must NOT wipe remote files.
         let missing_dir = sync_root.path().parent().unwrap().join(format!("tm-missing-{}", NodeId::new()));
+        std::fs::create_dir_all(&missing_dir).unwrap();
         let p2 = mk_pair(&missing_dir, SyncFolderMode::Bidirectional, vec![]);
         let r2_id = p2.remote_root_node_id;
         backend.put_remote(r2_id, "precious.txt", b"safe".to_vec(), now_unix_ms());
         mgr.add_pair(p2).unwrap();
+        std::fs::remove_dir_all(&missing_dir).unwrap();
         let r_miss = mgr.reconcile_now().await.unwrap();
         let miss_rep = r_miss.into_iter().find(|r| r.errors.iter().any(|e| e.contains("local root"))).unwrap();
         assert_eq!(miss_rep.deleted_remote, 0);
@@ -2876,5 +3595,377 @@ mod tests {
     fn utc_ymd_formats_known_dates() {
         assert_eq!(utc_ymd_from_unix_ms(0), "1970-01-01");
         assert_eq!(utc_ymd_from_unix_ms(1_798_761_600_000), "2027-01-01");
+    }
+
+    #[tokio::test]
+    async fn same_size_fast_edit_within_2s_and_remote_hash_change_are_detected() {
+        let sync_root = TempDir::new("fast-sr");
+        let data_dir = TempDir::new("fast-dd");
+        let local = TempDir::new("fast-local");
+        let file = local.path().join("doc.txt");
+        std::fs::write(&file, b"AAAA").unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        backend.use_content_hash.store(true, Ordering::Relaxed);
+        let mgr = LocalSyncManager::new(
+            backend.clone(),
+            LocalSyncConfig::new(
+                sync_root.path().to_path_buf(),
+                data_dir.path().to_path_buf(),
+                "PC-Fast".into(),
+            ),
+        );
+        let pair = mk_pair(local.path(), SyncFolderMode::Bidirectional, vec![]);
+        let pair_id = pair.pair_id;
+        let root_id = pair.remote_root_node_id;
+        mgr.add_pair(pair).unwrap();
+        mgr.reconcile_now().await.unwrap();
+        assert_eq!(backend.get_remote(root_id, "doc.txt").unwrap(), b"AAAA");
+
+        // Same-size edit ONLY 50 ms later (well within 2s!) must still be detected and uploaded.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&file, b"BBBB").unwrap();
+        let rep = mgr
+            .sync_changed_paths(pair_id, &["doc.txt".into()])
+            .await
+            .unwrap();
+        assert_eq!(rep.uploaded, 1);
+        assert_eq!(backend.get_remote(root_id, "doc.txt").unwrap(), b"BBBB");
+
+        // Remote edit with identical size and identical mtime_ms, differing ONLY in content_hash
+        // (same node_id) must be detected by `is_remote_changed` and downloaded.
+        {
+            let mut guard = backend.files.lock().unwrap();
+            let entry = guard.get_mut(&(root_id, "doc.txt".to_string())).unwrap();
+            entry.bytes = b"CCCC".to_vec();
+            entry.meta.content_hash = Some(MockBackend::hash_bytes(b"CCCC"));
+        }
+        let rep2 = mgr.reconcile_now().await.unwrap().pop().unwrap();
+        assert_eq!(rep2.downloaded, 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"CCCC");
+    }
+
+    #[tokio::test]
+    async fn conflicts_record_to_backend_case_renames_propagate_and_3way_hash_dedups() {
+        let sync_root = TempDir::new("cr-sr");
+        let data_dir = TempDir::new("cr-dd");
+        let local = TempDir::new("cr-local");
+        std::fs::write(local.path().join("Notes.txt"), b"v1").unwrap();
+        std::fs::write(local.path().join("same.txt"), b"init").unwrap();
+        std::fs::write(local.path().join("delmod.txt"), b"orig").unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        backend.use_content_hash.store(true, Ordering::Relaxed);
+        let mgr = LocalSyncManager::new(
+            backend.clone(),
+            LocalSyncConfig::new(
+                sync_root.path().to_path_buf(),
+                data_dir.path().to_path_buf(),
+                "PC-CR".into(),
+            ),
+        );
+        let pair = mk_pair(local.path(), SyncFolderMode::Bidirectional, vec![]);
+        let root_id = pair.remote_root_node_id;
+        mgr.add_pair(pair).unwrap();
+        mgr.reconcile_now().await.unwrap();
+
+        // 1. Local case-only rename propagates to remote via `rename_remote`.
+        std::fs::rename(local.path().join("Notes.txt"), local.path().join("notes.txt")).unwrap();
+        let _ = mgr.reconcile_now().await.unwrap();
+        assert!(
+            backend
+                .renames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(o, n)| o == "Notes.txt" && n == "notes.txt")
+        );
+        assert_eq!(
+            backend
+                .files
+                .lock()
+                .unwrap()
+                .get(&(root_id, "notes.txt".to_string()))
+                .unwrap()
+                .meta
+                .name,
+            "notes.txt"
+        );
+
+        // 1b. Remote-only case rename propagates locally via in-place rename.
+        {
+            let mut guard = backend.files.lock().unwrap();
+            let node = guard.get_mut(&(root_id, "notes.txt".to_string())).unwrap();
+            node.rel_path = "NOTES.TXT".to_string();
+            node.meta.name = "NOTES.TXT".to_string();
+        }
+        let _ = mgr.reconcile_now().await.unwrap();
+        let disk_name = std::fs::read_dir(local.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.eq_ignore_ascii_case("notes.txt"))
+            .unwrap();
+        assert_eq!(disk_name, "NOTES.TXT");
+        // Restore casing for step 3 below.
+        std::fs::rename(local.path().join("NOTES.TXT"), local.path().join("notes.txt")).unwrap();
+        let _ = mgr.reconcile_now().await.unwrap();
+
+        // 2. 3-way (true, true) with identical content hash deduplicates with ZERO conflicts!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        std::fs::write(local.path().join("same.txt"), b"identical-v2").unwrap();
+        backend.put_remote(
+            root_id,
+            "same.txt",
+            b"identical-v2".to_vec(),
+            now_unix_ms() + 30_000,
+        );
+        let rep_dedup = mgr.reconcile_now().await.unwrap().pop().unwrap();
+        assert_eq!(rep_dedup.conflicts, 0);
+        assert!(backend.conflicts.lock().unwrap().is_empty());
+
+        // 3. Delete-vs-modify, Modify-vs-modify, and TypeMismatch all invoke `record_conflict`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        std::fs::write(local.path().join("delmod.txt"), b"local-modified").unwrap();
+        backend.remove_remote(root_id, "delmod.txt");
+
+        std::fs::write(local.path().join("notes.txt"), b"local-conflict-v2").unwrap();
+        backend.put_remote(
+            root_id,
+            "notes.txt",
+            b"remote-conflict-v2".to_vec(),
+            now_unix_ms() + 60_000,
+        );
+
+        std::fs::write(local.path().join("mismatch"), b"as-file").unwrap();
+        backend.put_remote_dir(root_id, "mismatch");
+
+        let rep_conf = mgr.reconcile_now().await.unwrap().pop().unwrap();
+        assert_eq!(rep_conf.conflicts, 3);
+        let recorded = backend.conflicts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded.iter().any(|c| c.kind == LocalSyncConflictKind::DeleteVsModify));
+        assert!(recorded.iter().any(|c| c.kind == LocalSyncConflictKind::ModifyVsModify && c.conflict_copy_node_id.is_some()));
+        assert!(recorded.iter().any(|c| c.kind == LocalSyncConflictKind::TypeMismatch));
+    }
+
+    #[tokio::test]
+    async fn removing_default_bak_ignore_syncs_bak_while_internal_tm2dl_tmp_stays_ignored() {
+        let sync_root = TempDir::new("ign-sr");
+        let data_dir = TempDir::new("ign-dd");
+        let local = TempDir::new("ign-local");
+        std::fs::write(local.path().join("db.bak"), b"backup-bytes").unwrap();
+        std::fs::write(local.path().join("partial.tm2dl.tmp"), b"staging").unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        let mgr = LocalSyncManager::new(
+            backend.clone(),
+            LocalSyncConfig::new(
+                sync_root.path().to_path_buf(),
+                data_dir.path().to_path_buf(),
+                "PC-Ign".into(),
+            ),
+        );
+        // Default global ignores include *.bak.
+        assert!(mgr.global_ignore_patterns().iter().any(|p| p == "*.bak"));
+
+        // Clear all user global ignore patterns (removing *.bak and *.tmp).
+        mgr.set_global_ignore_patterns(&[]).unwrap();
+        let pair = mk_pair(local.path(), SyncFolderMode::BackupOneWay, vec![]);
+        let root_id = pair.remote_root_node_id;
+        mgr.add_pair(pair).unwrap();
+
+        let rep = mgr.reconcile_now().await.unwrap().pop().unwrap();
+        assert_eq!(rep.uploaded, 1);
+        assert_eq!(backend.get_remote(root_id, "db.bak").unwrap(), b"backup-bytes");
+        // Internal download temp file is ALWAYS ignored even with empty user ignore list.
+        assert!(!backend.has_remote(root_id, "partial.tm2dl.tmp"));
+    }
+
+    #[tokio::test]
+    async fn nested_folder_tree_deletes_in_one_pass_both_directions() {
+        let sync_root = TempDir::new("tree-sr");
+        let data_dir = TempDir::new("tree-dd");
+        let local = TempDir::new("tree-local");
+        std::fs::create_dir_all(local.path().join("a/b/c")).unwrap();
+        std::fs::write(local.path().join("a/b/c/file.txt"), b"deep").unwrap();
+        std::fs::create_dir_all(local.path().join("x/y/z")).unwrap();
+        std::fs::write(local.path().join("x/y/z/leaf.txt"), b"leaf").unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        let mgr = LocalSyncManager::new(
+            backend.clone(),
+            LocalSyncConfig::new(
+                sync_root.path().to_path_buf(),
+                data_dir.path().to_path_buf(),
+                "PC-Tree".into(),
+            ),
+        );
+        let pair = mk_pair(local.path(), SyncFolderMode::Bidirectional, vec![]);
+        let root_id = pair.remote_root_node_id;
+        mgr.add_pair(pair).unwrap();
+        mgr.reconcile_now().await.unwrap();
+
+        // Remote deletes entire a/b/c/file.txt tree; local deletes entire x/y/z/leaf.txt tree.
+        backend.remove_remote(root_id, "a/b/c/file.txt");
+        backend.remove_remote(root_id, "a/b/c");
+        backend.remove_remote(root_id, "a/b");
+        backend.remove_remote(root_id, "a");
+        std::fs::remove_dir_all(local.path().join("x")).unwrap();
+
+        // ONE single reconcile pass must remove every nested file and directory with zero ghosts!
+        let rep = mgr.reconcile_now().await.unwrap().pop().unwrap();
+        assert_eq!(rep.deleted_local, 4);
+        assert_eq!(rep.deleted_remote, 4);
+        assert!(!local.path().join("a").exists());
+        assert!(!backend.has_remote(root_id, "x"));
+        assert!(!backend.has_remote(root_id, "x/y"));
+        assert!(!backend.has_remote(root_id, "x/y/z"));
+        assert!(!backend.has_remote(root_id, "x/y/z/leaf.txt"));
+    }
+
+    #[test]
+    fn watcher_filters_any_continuous_and_validates_pair_paths_and_echo_grace() {
+        let events = vec![
+            DebouncedEvent::new(PathBuf::from("copying.iso"), DebouncedEventKind::AnyContinuous),
+            DebouncedEvent::new(PathBuf::from("ready.txt"), DebouncedEventKind::Any),
+        ];
+        assert_eq!(
+            filter_completed_debounced_paths(events),
+            vec![PathBuf::from("ready.txt")]
+        );
+
+        let sync_root = TempDir::new("val-sr");
+        let data_dir = TempDir::new("val-dd");
+        let file_path = data_dir.path().parent().unwrap().join(format!("tm-notdir-{}.txt", NodeId::new()));
+        std::fs::write(&file_path, b"not a dir").unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        let mut cfg = LocalSyncConfig::new(
+            sync_root.path().to_path_buf(),
+            data_dir.path().to_path_buf(),
+            "PC-Val".into(),
+        );
+        cfg.debounce_ms = 1_500;
+        let mgr = LocalSyncManager::new(backend, cfg);
+
+        // Echo grace = 2 * debounce_ms + 1500ms = 4500ms.
+        assert_eq!(mgr.state.echo_grace(), Duration::from_millis(4_500));
+
+        // Relative path rejected.
+        assert!(mgr.validate_pair_path(Path::new("relative/folder")).is_err());
+        // Missing directory rejected.
+        let missing = sync_root.path().parent().unwrap().join(format!("tm-nope-{}", NodeId::new()));
+        assert!(mgr.validate_pair_path(&missing).is_err());
+        // Regular file rejected.
+        assert!(mgr.validate_pair_path(&file_path).is_err());
+        let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[tokio::test]
+    async fn notify_remote_paths_changed_triggers_debounced_reconcile_for_matching_bidirectional_pairs() {
+        let sync_root = TempDir::new("nr-sr");
+        let data_dir = TempDir::new("nr-dd");
+        let bi_local = TempDir::new("nr-bi");
+        let ow_local = TempDir::new("nr-ow");
+
+        let backend = Arc::new(MockBackend::default());
+        let mut cfg = LocalSyncConfig::new(
+            sync_root.path().to_path_buf(),
+            data_dir.path().to_path_buf(),
+            "PC-NR".into(),
+        );
+        cfg.debounce_ms = 60;
+        let mgr = LocalSyncManager::new(backend.clone(), cfg);
+
+        let mut bi_pair = mk_pair(bi_local.path(), SyncFolderMode::Bidirectional, vec![]);
+        bi_pair.remote_display_path = "/Work/Projects".into();
+        let bi_id = bi_pair.pair_id;
+        let bi_root = bi_pair.remote_root_node_id;
+        mgr.add_pair(bi_pair).unwrap();
+
+        let mut ow_pair = mk_pair(ow_local.path(), SyncFolderMode::BackupOneWay, vec![]);
+        ow_pair.remote_display_path = "/Work/Projects".into();
+        mgr.add_pair(ow_pair).unwrap();
+
+        // Unrelated remote path matches 0 pairs.
+        assert!(
+            mgr.notify_remote_paths_changed(&["/Photos/pic.jpg".into()])
+                .is_empty()
+        );
+
+        // Place new remote file under bi_root and notify with matching path (case-insensitive).
+        backend.put_remote(bi_root, "spec.md", b"from-cloud".to_vec(), now_unix_ms());
+        let matched = mgr.notify_remote_paths_changed(&["work/projects/spec.md".into()]);
+        assert_eq!(matched, vec![bi_id]);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if bi_local.path().join("spec.md").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            std::fs::read(bi_local.path().join("spec.md")).unwrap(),
+            b"from-cloud"
+        );
+        // BackupOneWay pair never downloads.
+        assert!(!ow_local.path().join("spec.md").exists());
+    }
+
+    #[tokio::test]
+    async fn transient_watcher_error_unwedges_watched_paths_and_rewatches_existing_dir() {
+        let sync_root = TempDir::new("rw-sr");
+        let data_dir = TempDir::new("rw-dd");
+        let local = TempDir::new("rw-local");
+
+        let backend = Arc::new(MockBackend::default());
+        let mut cfg = LocalSyncConfig::new(
+            sync_root.path().to_path_buf(),
+            data_dir.path().to_path_buf(),
+            "PC-RW".into(),
+        );
+        cfg.debounce_ms = 100;
+        let mgr = LocalSyncManager::new(backend.clone(), cfg);
+        let pair = mk_pair(local.path(), SyncFolderMode::BackupOneWay, vec![]);
+        let root_id = pair.remote_root_node_id;
+        mgr.add_pair(pair).unwrap();
+        mgr.start_watching(tokio::runtime::Handle::current()).unwrap();
+        assert!(
+            mgr.state
+                .watched_paths
+                .lock()
+                .unwrap()
+                .contains(local.path())
+        );
+
+        // Simulate transient notify error: path still exists on disk, so recover_watcher_paths
+        // removes it from watched_paths and re-arms watching cleanly.
+        mgr.state
+            .recover_watcher_paths(&[local.path().to_path_buf()], "transient rearm error");
+        assert!(
+            mgr.state
+                .watched_paths
+                .lock()
+                .unwrap()
+                .contains(local.path())
+        );
+
+        std::fs::write(local.path().join("after_recover.txt"), b"recovered").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if backend.get_remote(root_id, "after_recover.txt").as_deref()
+                == Some(b"recovered".as_slice())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        mgr.stop_watching();
+        assert_eq!(
+            backend.get_remote(root_id, "after_recover.txt").as_deref(),
+            Some(b"recovered".as_slice())
+        );
     }
 }

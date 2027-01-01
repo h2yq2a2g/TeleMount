@@ -1,6 +1,6 @@
 //! Disk-backed `TM2B` Pack staging manager and dead-ratio `PackCompactor`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,36 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// RAII guard pinning a staging pack `BlobId` in [`PackManager`] so `seal_*` and
+/// `flush_sealed_packs` cannot seal or upload/delete the pack until referencing
+/// `version_extents` rows are committed in SQLite.
+#[derive(Debug)]
+pub struct PackPinGuard {
+    pins: Arc<Mutex<HashMap<BlobId, usize>>>,
+    blob_id: BlobId,
+}
+
+impl PackPinGuard {
+    /// Returns the pinned pack's `BlobId`.
+    pub fn blob_id(&self) -> BlobId {
+        self.blob_id
+    }
+}
+
+impl Drop for PackPinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.pins.lock()
+            && let Some(count) = g.get_mut(&self.blob_id)
+        {
+            if *count <= 1 {
+                g.remove(&self.blob_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// Coordinates appending small `TM2B` objects to a single staging pack file under
 /// `<data_dir>/packs/`, sealing on target-size or idle timeout, crash recovery, and uploading.
 pub struct PackManager {
@@ -49,6 +79,7 @@ pub struct PackManager {
     packs_dir: PathBuf,
     activity: Arc<ActivityLog>,
     active_lock: Mutex<Option<BlobId>>,
+    pinned_packs: Arc<Mutex<HashMap<BlobId, usize>>>,
     flush_lock: tokio::sync::Mutex<()>,
     inflight_uploads: Arc<AtomicUsize>,
 }
@@ -79,9 +110,28 @@ impl PackManager {
             packs_dir,
             activity,
             active_lock: Mutex::new(None),
+            pinned_packs: Arc::new(Mutex::new(HashMap::new())),
             flush_lock: tokio::sync::Mutex::new(()),
             inflight_uploads,
         })
+    }
+
+    /// Returns `true` if `blob_id` currently has an active [`PackPinGuard`] awaiting metadata commit.
+    pub fn is_pack_pinned(&self, blob_id: BlobId) -> bool {
+        self.pinned_packs
+            .lock()
+            .map(|g| g.get(&blob_id).copied().unwrap_or(0) > 0)
+            .unwrap_or(false)
+    }
+
+    fn pin_pack(&self, blob_id: BlobId) -> PackPinGuard {
+        if let Ok(mut g) = self.pinned_packs.lock() {
+            *g.entry(blob_id).or_insert(0) += 1;
+        }
+        PackPinGuard {
+            pins: Arc::clone(&self.pinned_packs),
+            blob_id,
+        }
     }
 
     /// Returns the `<data_dir>/packs` directory path.
@@ -104,7 +154,8 @@ impl PackManager {
     }
 
     /// Same as `append_object`, but defers sealing the active pack until the caller commits
-    /// referencing `version_extents` rows (eliminating the flush/GC race window).
+    /// referencing `version_extents` rows. Prefer [`append_object_deferred_pinned`] to also pin
+    /// the pack against concurrent flushes/rotations until commit finishes.
     pub fn append_object_deferred<R: Read>(
         &self,
         plain_size: u64,
@@ -112,6 +163,21 @@ impl PackManager {
         pack_target_bytes: u64,
         now_ms: i64,
     ) -> Result<PackedEntry> {
+        let (entry, _guard) =
+            self.append_object_deferred_pinned(plain_size, reader, pack_target_bytes, now_ms)?;
+        Ok(entry)
+    }
+
+    /// Appends one `TM2B` object into the active pack and returns a [`PackPinGuard`] acquired
+    /// before releasing `active_lock`. Holding the guard prevents `seal_*` and `flush_sealed_packs`
+    /// from sealing or uploading the pack until the caller commits `version_extents` in SQLite.
+    pub fn append_object_deferred_pinned<R: Read>(
+        &self,
+        plain_size: u64,
+        reader: &mut R,
+        pack_target_bytes: u64,
+        now_ms: i64,
+    ) -> Result<(PackedEntry, PackPinGuard)> {
         let cipher_len = tm_core::tm2b_cipher_size(plain_size);
         let obj_id = generate_obj_id()?;
 
@@ -222,15 +288,22 @@ impl PackManager {
         self.db.upsert_blob(&blob)?;
         self.db.upsert_pending_pack(&pending)?;
 
-        Ok(PackedEntry {
-            blob,
-            blob_offset,
-            cipher_len: actual_cipher_len,
-            plain_len: plain_size,
-        })
+        // Acquire the pin BEFORE dropping `active_guard` so no concurrent `seal_*` or
+        // `flush_sealed_packs` can slip into the window between append and `upsert_file_version`.
+        let pin = self.pin_pack(blob.blob_id);
+
+        Ok((
+            PackedEntry {
+                blob,
+                blob_offset,
+                cipher_len: actual_cipher_len,
+                plain_len: plain_size,
+            },
+            pin,
+        ))
     }
 
-    /// Seals the currently active pack if it has reached `pack_target_bytes`.
+    /// Seals the currently active pack if it has reached `pack_target_bytes` (skipped if pinned).
     pub fn maybe_seal_active(&self, pack_target_bytes: u64) -> Result<bool> {
         if pack_target_bytes == 0 {
             return Ok(false);
@@ -242,6 +315,9 @@ impl PackManager {
         let Some(bid) = *active_guard else {
             return Ok(false);
         };
+        if self.is_pack_pinned(bid) {
+            return Ok(false);
+        }
         let Some(pack) = self.db.get_pending_pack(bid)? else {
             *active_guard = None;
             return Ok(false);
@@ -254,7 +330,7 @@ impl PackManager {
         Ok(false)
     }
 
-    /// Seals the currently active pack if it has been idle for at least `idle_secs`.
+    /// Seals the currently active pack if it has been idle for at least `idle_secs` (skipped if pinned).
     pub fn seal_if_idle(&self, idle_secs: u64, now_ms: i64) -> Result<Option<PendingPack>> {
         let mut active_guard = self
             .active_lock
@@ -263,6 +339,9 @@ impl PackManager {
         let Some(bid) = *active_guard else {
             return Ok(None);
         };
+        if self.is_pack_pinned(bid) {
+            return Ok(None);
+        }
         let Some(mut pack) = self.db.get_pending_pack(bid)? else {
             *active_guard = None;
             return Ok(None);
@@ -280,15 +359,19 @@ impl PackManager {
         Ok(None)
     }
 
-    /// Forces sealing of the active pack (used on shutdown or explicit flush).
+    /// Forces sealing of the active pack (used on shutdown or explicit flush; skipped if pinned).
     pub fn seal_active(&self) -> Result<Option<PendingPack>> {
         let mut active_guard = self
             .active_lock
             .lock()
             .map_err(|_| TmError::Internal("pack manager mutex poisoned".into()))?;
-        let Some(bid) = active_guard.take() else {
+        let Some(bid) = *active_guard else {
             return Ok(None);
         };
+        if self.is_pack_pinned(bid) {
+            return Ok(None);
+        }
+        active_guard.take();
         let Some(mut pack) = self.db.get_pending_pack(bid)? else {
             return Ok(None);
         };
@@ -299,12 +382,27 @@ impl PackManager {
         Ok(Some(pack))
     }
 
-    /// Recovers leftover staging packs after a crash/restart by sealing non-empty local packs
-    /// so the uploader flushes them to Telegram promptly, and discarding empty/missing packs.
+    /// Recovers leftover staging packs after a crash/restart or `data_dir` relocation by rewriting
+    /// `local_path` into `self.packs_dir/<filename>`, sealing non-empty local packs so the uploader
+    /// flushes them promptly, and discarding empty/missing packs.
     pub fn recover_pending_packs(&self, now_ms: i64) -> Result<usize> {
         let pending = self.db.list_pending_packs()?;
         let mut recovered = 0usize;
         for mut pack in pending {
+            let file_name = pack
+                .local_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| {
+                    std::ffi::OsString::from(format!("{PACK_FILE_PREFIX}{}.bin", pack.blob_id))
+                });
+            let expected_path = self.packs_dir.join(file_name);
+            let mut path_rewritten = false;
+            if pack.local_path != expected_path && expected_path.exists() {
+                pack.local_path = expected_path;
+                path_rewritten = true;
+            }
+
             if pack.local_path.exists() {
                 let len = fs::metadata(&pack.local_path)?.len();
                 if len == 0 || pack.entry_count == 0 {
@@ -312,7 +410,7 @@ impl PackManager {
                     self.db.delete_pending_pack(pack.blob_id)?;
                     continue;
                 }
-                if !pack.sealed || pack.bytes_written != len {
+                if path_rewritten || !pack.sealed || pack.bytes_written != len {
                     pack.bytes_written = len;
                     pack.sealed = true;
                     pack.last_append_at = now_ms;
@@ -331,8 +429,8 @@ impl PackManager {
         Ok(recovered)
     }
 
-    /// Uploads every sealed pending pack to the Primary Telegram channel, atomically commits its
-    /// coordinates & removes the `pending_packs` row, and deletes the local `.bin` file.
+    /// Uploads every sealed, unpinned pending pack to the Primary Telegram channel, atomically commits
+    /// its coordinates & removes the `pending_packs` row, and deletes the local `.bin` file.
     pub async fn flush_sealed_packs(
         &self,
         tg_pool: &TgPool,
@@ -348,14 +446,27 @@ impl PackManager {
         let pending = self.db.list_pending_packs()?;
         let mut uploaded = Vec::new();
 
-        for pack in pending {
-            if !pack.sealed {
+        for mut pack in pending {
+            if !pack.sealed || self.is_pack_pinned(pack.blob_id) {
                 continue;
             }
             if !pack.local_path.exists() {
-                warn!(blob_id = %pack.blob_id, path = %pack.local_path.display(), "quarantining missing sealed pack file");
-                let _ = self.db.delete_pending_pack(pack.blob_id);
-                continue;
+                let fallback_name = pack
+                    .local_path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| {
+                        std::ffi::OsString::from(format!("{PACK_FILE_PREFIX}{}.bin", pack.blob_id))
+                    });
+                let fallback_path = self.packs_dir.join(fallback_name);
+                if fallback_path.exists() {
+                    pack.local_path = fallback_path;
+                    let _ = self.db.upsert_pending_pack(&pack);
+                } else {
+                    warn!(blob_id = %pack.blob_id, path = %pack.local_path.display(), "quarantining missing sealed pack file");
+                    let _ = self.db.delete_pending_pack(pack.blob_id);
+                    continue;
+                }
             }
             let meta_path = pack.local_path.clone();
             let total_size = tokio::task::spawn_blocking(move || fs::metadata(&meta_path).map(|m| m.len()))

@@ -12,43 +12,51 @@ use crate::dto::{AccountSummary, IpcResult, parse_ipc_id, to_ipc_err};
 use crate::state::AppState;
 
 #[tauri::command]
-pub fn list_accounts(state: State<'_, Arc<AppState>>) -> IpcResult<Vec<AccountSummary>> {
-    let db = state
-        .open_or_get_db()
-        .map_err(to_ipc_err)?
-        .ok_or_else(|| to_ipc_err(TmError::Configuration("database not initialized".into())))?;
-    let active = state.active_runtime();
-    let accounts = db.list_accounts().map_err(to_ipc_err)?;
-    Ok(accounts
-        .into_iter()
-        .map(|a| {
-            let connected = active.as_ref().is_some_and(|rt| {
-                rt.engine
-                    .tg_pool()
-                    .get(a.account_id)
-                    .is_some_and(|t| t.connection_state().is_connected())
-            });
-            AccountSummary {
-                account_id: a.account_id,
-                role: a.role,
-                label: a.label,
-                phone_hint: a.phone_hint,
-                channel_id: a.channel_id,
-                channel_title: a.channel_title,
-                enabled: a.enabled,
-                connected,
-                created_at: a.created_at,
-            }
-        })
-        .collect())
+pub async fn list_accounts(state: State<'_, Arc<AppState>>) -> IpcResult<Vec<AccountSummary>> {
+    let state_arc = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || -> tm_core::Result<Vec<AccountSummary>> {
+        let db = state_arc
+            .open_or_get_db()?
+            .ok_or_else(|| TmError::Configuration("database not initialized".into()))?;
+        let active = state_arc.active_runtime();
+        let accounts = db.list_accounts()?;
+        Ok(accounts
+            .into_iter()
+            .map(|a| {
+                let connected = active.as_ref().is_some_and(|rt| {
+                    rt.engine
+                        .tg_pool()
+                        .get(a.account_id)
+                        .is_some_and(|t| t.connection_state().is_connected())
+                });
+                AccountSummary {
+                    account_id: a.account_id,
+                    role: a.role,
+                    label: a.label,
+                    phone_hint: a.phone_hint,
+                    channel_id: a.channel_id,
+                    channel_title: a.channel_title,
+                    enabled: a.enabled,
+                    connected,
+                    created_at: a.created_at,
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("list_accounts join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn get_mirror_status(state: State<'_, Arc<AppState>>) -> IpcResult<MirrorStatus> {
+pub async fn get_mirror_status(state: State<'_, Arc<AppState>>) -> IpcResult<MirrorStatus> {
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    rt.engine.mirror_status().map_err(to_ipc_err)
+    tokio::task::spawn_blocking(move || rt.engine.mirror_status())
+        .await
+        .map_err(|e| to_ipc_err(TmError::Internal(format!("get_mirror_status join: {e}"))))?
+        .map_err(to_ipc_err)
 }
 
 #[tauri::command]
@@ -61,7 +69,7 @@ pub async fn sync_all_mirrors(state: State<'_, Arc<AppState>>) -> IpcResult<()> 
 }
 
 #[tauri::command]
-pub fn promote_backup_account(
+pub async fn promote_backup_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> IpcResult<MirrorStatus> {
@@ -69,21 +77,23 @@ pub fn promote_backup_account(
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let outcome = rt
-        .engine
-        .promote_backup_to_primary(aid)
-        .map_err(to_ipc_err)?;
-    let mut status = rt.engine.mirror_status().map_err(to_ipc_err)?;
-    if outcome.pending_blobs_before_promote > 0
-        && let Some(primary) = status.accounts.iter_mut().find(|a| a.account_id == aid)
-        && primary.last_error.is_none()
-    {
-        primary.last_error = Some(format!(
-            "{} blob(s) had not mirrored before promotion",
-            outcome.pending_blobs_before_promote
-        ));
-    }
-    Ok(status)
+    tokio::task::spawn_blocking(move || -> tm_core::Result<MirrorStatus> {
+        let outcome = rt.engine.promote_backup_to_primary(aid)?;
+        let mut status = rt.engine.mirror_status()?;
+        if outcome.pending_blobs_before_promote > 0
+            && let Some(primary) = status.accounts.iter_mut().find(|a| a.account_id == aid)
+            && primary.last_error.is_none()
+        {
+            primary.last_error = Some(format!(
+                "{} blob(s) had not mirrored before promotion",
+                outcome.pending_blobs_before_promote
+            ));
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("promote_backup_account join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
@@ -108,8 +118,13 @@ pub async fn remove_account(
     if let Some(tr) = rt.engine.tg_pool().remove(aid) {
         tr.shutdown().await;
     }
-    rt.db.delete_account(aid).map_err(to_ipc_err)?;
-    rt.engine.mirror_status().map_err(to_ipc_err)
+    tokio::task::spawn_blocking(move || -> tm_core::Result<MirrorStatus> {
+        rt.db.delete_account(aid)?;
+        rt.engine.mirror_status()
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("remove_account join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
@@ -131,11 +146,14 @@ pub async fn compact_packs(state: State<'_, Arc<AppState>>) -> IpcResult<Compact
 }
 
 #[tauri::command]
-pub fn scan_orphans(state: State<'_, Arc<AppState>>) -> IpcResult<OrphanReport> {
+pub async fn scan_orphans(state: State<'_, Arc<AppState>>) -> IpcResult<OrphanReport> {
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    rt.engine.scan_orphans().map_err(to_ipc_err)
+    tokio::task::spawn_blocking(move || rt.engine.scan_orphans())
+        .await
+        .map_err(|e| to_ipc_err(TmError::Internal(format!("scan_orphans join: {e}"))))?
+        .map_err(to_ipc_err)
 }
 
 #[tauri::command]

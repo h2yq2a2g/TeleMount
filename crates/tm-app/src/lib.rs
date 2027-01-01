@@ -12,16 +12,17 @@ pub mod window;
 #[cfg(test)]
 mod tests;
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use tauri::RunEvent;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 
 use crate::commands::{
     accounts, dashboard, localsync, onboarding, settings, telegram, versions_trash,
@@ -32,6 +33,10 @@ use crate::window::{show_or_create_main_window, spawn_event_broadcaster};
 
 static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
 static STARTUP_DONE: AtomicBool = AtomicBool::new(false);
+static STARTUP_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+const STARTUP_LOG_MAX_BYTES: u64 = 256 * 1024;
+const RUNTIME_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Path to the lightweight startup diagnostic log (`%LocalAppData%\TeleMount\startup.log`).
 pub fn startup_log_path() -> PathBuf {
@@ -41,15 +46,150 @@ pub fn startup_log_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("startup.log"))
 }
 
-/// Appends a single timestamped line to `startup.log` (best-effort, never panics).
+/// Path to the size-capped production tracing log (`%LocalAppData%\TeleMount\telemount.log`).
+pub fn runtime_log_path() -> PathBuf {
+    crate::bootstrap::default_bootstrap_path()
+        .parent()
+        .map(|p| p.join("telemount.log"))
+        .unwrap_or_else(|| PathBuf::from("telemount.log"))
+}
+
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size < max_bytes {
+        return;
+    }
+    let old_path = path.with_extension("log.old");
+    let _ = std::fs::remove_file(&old_path);
+    if std::fs::rename(path, &old_path).is_err() {
+        let _ = OpenOptions::new().write(true).truncate(true).open(path);
+    }
+}
+
+/// Appends a single timestamped line to `startup.log` (size-capped at 256 KiB, never panics).
 pub fn append_startup_log(level: &str, message: &str) {
+    let _guard = STARTUP_LOG_LOCK.lock();
     let path = startup_log_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    rotate_log_if_needed(&path, STARTUP_LOG_MAX_BYTES);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let ts = crate::bootstrap::unix_now_ms();
         let _ = writeln!(file, "[{ts}] [{level}] {message}");
+    }
+}
+
+struct RollingLogInner {
+    path: PathBuf,
+    max_bytes: u64,
+    file: Option<File>,
+    written: u64,
+}
+
+impl RollingLogInner {
+    fn ensure_open(&mut self) -> Option<&mut File> {
+        if self.file.is_none() {
+            if let Some(parent) = self.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            rotate_log_if_needed(&self.path, self.max_bytes);
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                self.written = f.metadata().map(|m| m.len()).unwrap_or(0);
+                self.file = Some(f);
+            }
+        }
+        self.file.as_mut()
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) {
+        if self.written.saturating_add(buf.len() as u64) > self.max_bytes {
+            self.file = None;
+            rotate_log_if_needed(&self.path, self.max_bytes);
+            self.written = 0;
+        }
+        if let Some(f) = self.ensure_open()
+            && f.write_all(buf).is_ok()
+        {
+            self.written = self.written.saturating_add(buf.len() as u64);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Thread-safe size-capped rolling file writer for `tracing_subscriber`.
+#[derive(Clone)]
+struct RollingFileMakeWriter {
+    inner: Arc<Mutex<RollingLogInner>>,
+}
+
+impl RollingFileMakeWriter {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RollingLogInner {
+                path,
+                max_bytes,
+                file: None,
+                written: 0,
+            })),
+        }
+    }
+}
+
+struct RollingFileWriterHandle {
+    inner: Arc<Mutex<RollingLogInner>>,
+}
+
+impl Write for RollingFileWriterHandle {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.write_bytes(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for RollingFileMakeWriter {
+    type Writer = RollingFileWriterHandle;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RollingFileWriterHandle {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let rolling = RollingFileMakeWriter::new(runtime_log_path(), RUNTIME_LOG_MAX_BYTES);
+    #[cfg(debug_assertions)]
+    {
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(rolling.and(std::io::stderr))
+            .try_init();
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(rolling)
+            .try_init();
     }
 }
 
@@ -96,33 +236,39 @@ fn install_panic_hook() {
     }));
 }
 
-/// Removes HKCU Explorer sidebar CLSID, CfApi Sync Root registration, and autostart Run entry
-/// during NSIS uninstallation (`telemount.exe --uninstall-cleanup`).
+/// Removes HKCU Explorer sidebar CLSID, SyncRootManager shell entry, CfApi Sync Root registration,
+/// and autostart Run / StartupApproved entries during NSIS uninstallation (`--uninstall-cleanup`).
 pub fn run_uninstall_cleanup() {
     append_startup_log("INFO", "running uninstall cleanup");
     let boot_path = crate::bootstrap::default_bootstrap_path();
     if let Ok(Some(ptr)) = crate::bootstrap::load_bootstrap(&boot_path) {
         let _ = tm_cfapi::unregister_sync_root(&ptr.sync_root);
     }
+    let _ = tm_cfapi::unregister_sync_root_manager(tm_cfapi::TELEMOUNT_SYNC_ROOT_ID);
     let _ = tm_cfapi::unregister_explorer_sidebar();
     #[cfg(windows)]
     {
         use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
         use windows::core::PCWSTR;
-        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
         let val_name: Vec<u16> = "TeleMount"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        unsafe {
-            let _ = RegDeleteKeyValueW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                PCWSTR(val_name.as_ptr()),
-            );
+        for key_path in [
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+        ] {
+            let subkey: Vec<u16> = key_path
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let _ = RegDeleteKeyValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    PCWSTR(val_name.as_ptr()),
+                );
+            }
         }
     }
 }
@@ -135,20 +281,9 @@ pub fn run() {
     }
     let _ = MAIN_THREAD_ID.set(std::thread::current().id());
     install_panic_hook();
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
+    init_tracing();
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    append_startup_log(
-        "INFO",
-        &format!(
-            "starting TeleMount v{} (minimized={start_minimized})",
-            env!("CARGO_PKG_VERSION")
-        ),
-    );
     let app_state = Arc::new(AppState::new_default());
     let state_setup = Arc::clone(&app_state);
     let state_run = Arc::clone(&app_state);
@@ -157,7 +292,12 @@ pub fn run() {
         .manage(app_state)
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|a| a == "--minimized") {
-                show_or_create_main_window(app);
+                // Defer window creation onto the async runtime so we NEVER invoke WebView2 COM
+                // initialization synchronously inside Win32 WM_COPYDATA (avoids RPC_E_CANTCALLOUT_ININPUTSYNCCALL).
+                let h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    show_or_create_main_window(&h);
+                });
             }
         }))
         .plugin(
@@ -169,6 +309,13 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            append_startup_log(
+                "INFO",
+                &format!(
+                    "starting TeleMount v{} (minimized={start_minimized})",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            );
             let handle = app.handle().clone();
             state_setup.set_app_handle(handle.clone());
             if let Err(err) = setup_tray(&handle, Arc::clone(&state_setup)) {

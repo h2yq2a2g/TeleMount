@@ -78,8 +78,9 @@ pub async fn check_for_updates(app: &AppHandle, state: &AppState) -> UpdateInfo 
     info
 }
 
-/// Downloads the latest update first, then gracefully shuts down the daemon before installing
-/// so `tauri-plugin-updater`'s exit cannot bypass pack/outbox flush or `CfDisconnectSyncRoot`.
+/// Downloads and verifies the latest update first, then flushes/disconnects the runtime without
+/// setting `quitting = true` before `update.install` succeeds; if installation fails, the runtime
+/// is cleanly re-activated so the app is never left bricked.
 pub async fn download_and_install(app: &AppHandle, state: &AppState) -> Result<()> {
     let updater = app
         .updater()
@@ -93,10 +94,28 @@ pub async fn download_and_install(app: &AppHandle, state: &AppState) -> Result<(
         .download(|_chunk, _total| {}, || {})
         .await
         .map_err(|e| TmError::Internal(format!("update download failed: {e}")))?;
-    state.shutdown_gracefully().await;
     update
-        .install(bytes)
-        .map_err(|e| TmError::Internal(format!("update install failed: {e}")))?;
+        .verify(&bytes)
+        .map_err(|e| TmError::Crypto(format!("update signature verification failed: {e}")))?;
+
+    state.suspend_runtime_for_update().await;
+    if let Err(err) = update.install(bytes) {
+        warn!(error = %err, "update install failed; re-activating vault runtime");
+        crate::append_startup_log("ERROR", &format!("update install failed: {err}"));
+        let rt_handle = tokio::runtime::Handle::current();
+        if let Err(react_err) = state.try_auto_activate(rt_handle).await {
+            warn!(error = %react_err, "failed to re-activate vault after update install error");
+            crate::append_startup_log(
+                "ERROR",
+                &format!("failed to re-activate vault after update install error: {react_err}"),
+            );
+        } else {
+            crate::tray::refresh_tray_menu(app, state);
+        }
+        return Err(TmError::Internal(format!("update install failed: {err}")));
+    }
+
+    state.mark_quitting();
     app.exit(0);
     Ok(())
 }

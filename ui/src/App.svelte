@@ -45,6 +45,7 @@
   let onboarding = $state<OnboardingState | null>(null);
   let dashboard = $state<DashboardOverview | null>(null);
   let dashboardError = $state<string | null>(null);
+  let startingRuntime = $state(false);
   let transfers = $state<TransferItem[]>([]);
   let hasLiveTransfers = $state(false);
   let conflicts = $state<SyncConflict[]>([]);
@@ -110,39 +111,69 @@
     return msg.includes('not initialized') || msg.includes('activating');
   }
 
+  function fetchConflictsIfNeeded(transitionedFromNull: boolean, ov: DashboardOverview) {
+    if (transitionedFromNull || (ov.syncStatus.unresolvedConflicts > 0 && conflicts.length === 0)) {
+      void listConflicts()
+        .then((cf) => {
+          if (!disposed) conflicts = cf;
+        })
+        .catch(() => {});
+    }
+  }
+
   async function refreshDashboard(options?: { retryColdStart?: boolean }) {
-    const maxAttempts = options?.retryColdStart ? 8 : 1;
+    const maxAttempts = options?.retryColdStart ? 30 : 1;
     dashboardError = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (disposed) return;
-      try {
-        const [ov, cf] = await Promise.all([
-          getDashboardOverview(),
-          listConflicts().catch(() => [] as SyncConflict[]),
-        ]);
+    if (options?.retryColdStart && !dashboard) {
+      startingRuntime = true;
+    }
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (disposed) return;
-        dashboard = ov;
-        dashboardError = null;
-        if (!hasLiveTransfers) {
-          transfers = ov.activeTransfers;
+        try {
+          const [ov, cf] = await Promise.all([
+            getDashboardOverview(),
+            listConflicts().catch(() => [] as SyncConflict[]),
+          ]);
+          if (disposed) return;
+          dashboard = ov;
+          dashboardError = null;
+          startingRuntime = false;
+          if (!hasLiveTransfers) {
+            transfers = ov.activeTransfers;
+          }
+          conflicts = cf;
+          trashCountOverride = null;
+          return;
+        } catch (err) {
+          if (disposed) return;
+          if (options?.retryColdStart && isActivatingError(err) && attempt < maxAttempts) {
+            if (dashboard) {
+              startingRuntime = false;
+              fetchConflictsIfNeeded(true, dashboard);
+              return;
+            }
+            await new Promise((r) => window.setTimeout(r, 400));
+            if (disposed) return;
+            if (dashboard) {
+              startingRuntime = false;
+              fetchConflictsIfNeeded(true, dashboard);
+              return;
+            }
+            continue;
+          }
+          startingRuntime = false;
+          const message = extractErrorMessage(err);
+          dashboardError = message;
+          if (!options?.retryColdStart || !isActivatingError(err)) {
+            pushToast(message, 'error');
+          }
+          return;
         }
-        conflicts = cf;
-        trashCountOverride = null;
-        return;
-      } catch (err) {
-        if (disposed) return;
-        if (options?.retryColdStart && isActivatingError(err) && attempt < maxAttempts) {
-          if (dashboard) return;
-          await new Promise((r) => window.setTimeout(r, 400));
-          if (dashboard || disposed) return;
-          continue;
-        }
-        const message = extractErrorMessage(err);
-        dashboardError = message;
-        if (!options?.retryColdStart || !isActivatingError(err)) {
-          pushToast(message, 'error');
-        }
-        return;
+      }
+    } finally {
+      if (!disposed && (dashboard !== null || dashboardError !== null)) {
+        startingRuntime = false;
       }
     }
   }
@@ -156,9 +187,12 @@
       }),
       onDashboardEvent((ov) => {
         if (disposed) return;
+        const wasNull = dashboard === null;
         dashboard = ov;
         dashboardError = null;
+        startingRuntime = false;
         trashCountOverride = null;
+        fetchConflictsIfNeeded(wasNull, ov);
       }),
       onConflictEvent((conflict) => {
         if (disposed) return;
@@ -207,7 +241,8 @@
       await attachEventListeners();
       if (disposed) return;
       if (ob.step === 'complete') {
-        await refreshDashboard({ retryColdStart: true });
+        bootstrapping = false;
+        void refreshDashboard({ retryColdStart: true });
       }
     } catch (err) {
       if (disposed) return;
@@ -325,22 +360,26 @@
         <div class="flex items-center justify-between gap-2 text-xs">
           <span class="inline-flex items-center gap-1.5 font-medium truncate">
             <span
-              class="w-2 h-2 rounded-full shrink-0 {hasFloodWait
-                ? 'bg-amber-500 animate-pulse'
-                : dashboard?.syncPaused
-                  ? 'bg-amber-500'
-                  : isOnline
-                    ? 'bg-emerald-500'
-                    : 'bg-rose-500'}"
+              class="w-2 h-2 rounded-full shrink-0 {startingRuntime && !dashboard
+                ? 'bg-sky-500 animate-pulse'
+                : hasFloodWait
+                  ? 'bg-amber-500 animate-pulse'
+                  : dashboard?.syncPaused
+                    ? 'bg-amber-500'
+                    : isOnline
+                      ? 'bg-emerald-500'
+                      : 'bg-rose-500'}"
             ></span>
             <span class="truncate" style="color: var(--tm-text-secondary);">
-              {hasFloodWait
-                ? t.sidebar.floodWait
-                : dashboard?.syncPaused
-                  ? t.sidebar.paused
-                  : isOnline
-                    ? t.sidebar.online
-                    : t.sidebar.offline}
+              {startingRuntime && !dashboard
+                ? t.sidebar.starting
+                : hasFloodWait
+                  ? t.sidebar.floodWait
+                  : dashboard?.syncPaused
+                    ? t.sidebar.paused
+                    : isOnline
+                      ? t.sidebar.online
+                      : t.sidebar.offline}
             </span>
           </span>
           <span class="tabular-nums text-[11px] shrink-0" style="color: var(--tm-text-muted);">
@@ -416,6 +455,14 @@
               {conflicts}
               onRefresh={() => refreshDashboard()}
             />
+          {:else if startingRuntime}
+            <div class="tm-surface rounded-2xl p-10 text-center space-y-2.5">
+              <Icon name="refresh" size={22} class="mx-auto animate-spin text-sky-500" />
+              <div class="text-sm font-medium">{t.overview.startingTitle}</div>
+              <div class="text-xs" style="color: var(--tm-text-muted);">
+                {t.overview.startingDesc}
+              </div>
+            </div>
           {:else}
             <div class="tm-surface rounded-2xl p-8 text-center space-y-3">
               <div class="text-xs" style="color: var(--tm-text-muted);">
@@ -441,14 +488,22 @@
           <LocalSyncTab
             {lang}
             deviceName={dashboard?.syncStatus.deviceName ?? 'Windows-PC'}
+            {unresolvedConflictCount}
+            onOpenOverview={() => (activeTab = 'overview')}
           />
         {:else if activeTab === 'accountsBackup'}
-          <AccountsBackupTab {lang} onRefreshDashboard={() => refreshDashboard()} />
+          <AccountsBackupTab
+            {lang}
+            connectedAccounts={dashboard?.connectedAccounts ?? 0}
+            primaryConnected={dashboard?.syncStatus.connected ?? false}
+            onRefreshDashboard={() => refreshDashboard()}
+          />
         {:else if activeTab === 'settings'}
           <SettingsTab
             {lang}
             {theme}
             {updateInfo}
+            syncPaused={dashboard?.syncPaused}
             onLangChange={(l) => handleLangChange(l, false)}
             onThemeChange={setTheme}
             onUpdateInfo={(info) => {

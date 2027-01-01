@@ -83,16 +83,11 @@ pub fn plan_lru_dehydration(
 /// On Windows uses `GetCompressedFileSizeW` so NTFS sparse/dehydrated placeholders report `0`.
 #[cfg(windows)]
 pub fn physical_size_on_disk(path: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, SetLastError};
     use windows::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
     use windows::core::PCWSTR;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::sync_root::to_wide_win32_path(path);
     let mut high = 0u32;
     // Clear thread last-error so a legitimate size with low DWORD == INVALID_FILE_SIZE (e.g. 4 GiB - 1)
     // is never misclassified as an error from a stale prior Win32 call.
@@ -404,18 +399,13 @@ fn walk_usage(dir: &Path, summary: &mut CacheUsageSummary) {
 
 #[cfg(windows)]
 fn file_cf_flags(path: &Path) -> (bool, bool) {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
     };
     use windows::core::PCWSTR;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::sync_root::to_wide_win32_path(path);
     let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(wide.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return (false, false);

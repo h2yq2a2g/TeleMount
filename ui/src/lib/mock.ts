@@ -521,26 +521,50 @@ export async function handleMockCommand<T>(
     case 'tg_list_channels':
       return [
         {
-          channelId: -1001987654321,
-          accessHash: 11223344,
+          channelId: 1987654321,
+          accessHash: '7891234567890123456',
           title: 'TeleMount Vault',
           isPrivate: true,
+          isMegagroup: false,
+          canPost: true,
           hasSnapshot: true,
         },
         {
-          channelId: -1001555666777,
-          accessHash: 99887766,
+          channelId: 1555666777,
+          accessHash: '-6543210987654321099',
           title: 'Personal Archive',
           isPrivate: true,
+          isMegagroup: false,
+          canPost: true,
+          hasSnapshot: false,
+        },
+        {
+          channelId: 1444333222,
+          accessHash: '1234567890123456789',
+          title: 'Team Megagroup',
+          isPrivate: true,
+          isMegagroup: true,
+          canPost: true,
+          hasSnapshot: false,
+        },
+        {
+          channelId: 1333222111,
+          accessHash: '987654321098765432',
+          title: 'News Broadcast (Read-only)',
+          isPrivate: false,
+          isMegagroup: false,
+          canPost: false,
           hasSnapshot: false,
         },
       ] as ChannelSummary[] as T;
     case 'tg_create_private_channel':
       return {
-        channelId: -1001000000000 - Math.floor(Math.random() * 99999),
-        accessHash: 12345678,
+        channelId: 1000000000 + Math.floor(Math.random() * 99999),
+        accessHash: '5432109876543210123',
         title: String(args.title ?? 'TeleMount Vault'),
         isPrivate: true,
+        isMegagroup: false,
+        canPost: true,
         hasSnapshot: false,
       } as T;
     case 'tg_select_channel': {

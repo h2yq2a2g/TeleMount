@@ -132,6 +132,22 @@ impl PersistedSession {
         Ok(encode_session_data(&guard))
     }
 
+    /// Re-encodes and saves the current in-memory session snapshot to `persistence`.
+    pub fn flush(&self) -> Result<()> {
+        let _persist = self
+            .persist_lock
+            .lock()
+            .map_err(|_| TmError::Internal("session persist lock poisoned".into()))?;
+        let encoded = Zeroizing::new({
+            let guard = self
+                .data
+                .lock()
+                .map_err(|_| TmError::Internal("session lock poisoned".into()))?;
+            encode_session_data(&guard)
+        });
+        self.persistence.save(&encoded)
+    }
+
     /// Replaces the in-memory session from serialized `TM2S` bytes and persists them immediately.
     pub fn replace_bytes(&self, bytes: &[u8]) -> Result<()> {
         let _persist = self
@@ -925,5 +941,18 @@ mod tests {
         let mem = session.updates_state().await.unwrap();
         let disk = PersistedSession::load(store).unwrap().updates_state().await.unwrap();
         assert_eq!(mem, disk);
+    }
+
+    #[tokio::test]
+    async fn flush_persists_current_session_even_when_store_is_empty() {
+        let store = Arc::new(MemoryPersistence::new());
+        let session = PersistedSession::new_empty(store.clone());
+        assert!(store.snapshot().is_none());
+
+        session.flush().unwrap();
+        let saved = store.snapshot().expect("flush must write TM2S bytes");
+        assert!(!saved.is_empty());
+        let decoded = decode_session_data(&saved).unwrap();
+        assert_eq!(decoded.home_dc, 2);
     }
 }

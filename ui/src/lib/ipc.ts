@@ -180,7 +180,7 @@ export function tgCreatePrivateChannel(
 export function tgSelectChannel(params: {
   sessionKey: string;
   channelId: number;
-  accessHash: number;
+  accessHash: string;
   title: string;
 }): Promise<AccountSummary> {
   return call<AccountSummary>('tg_select_channel', params);

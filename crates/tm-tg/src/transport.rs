@@ -28,6 +28,9 @@ pub trait TgTransport: Send + Sync {
     /// Returns the current connection lifecycle state.
     fn connection_state(&self) -> ConnectionState;
 
+    /// Records a connection or probe failure without overwriting `Disconnected` or `Unauthorized`.
+    fn mark_connection_error(&self, _message: String) {}
+
     /// Lists channels accessible to this account (broadcast channels and megagroups).
     fn list_channels(&self) -> BoxFuture<'_, Result<Vec<ChannelInfo>>>;
 
@@ -78,6 +81,14 @@ pub trait TgTransport: Send + Sync {
         to_channel: ChannelRef,
         msg_ids: &'a [i64],
     ) -> BoxFuture<'a, Result<HashMap<i64, UploadedDoc>>>;
+
+    /// Fast single-RPC check for whether `channel` contains a document matching `prefix` and `suffix`.
+    fn probe_channel_has_snapshot<'a>(
+        &'a self,
+        channel: ChannelRef,
+        prefix: &'a str,
+        suffix: &'a str,
+    ) -> BoxFuture<'a, Result<bool>>;
 
     /// Scans channel documents matching `filter` (`prefix`, `min_msg_id`, `max_msg_id`, `limit`).
     fn list_channel_docs<'a>(

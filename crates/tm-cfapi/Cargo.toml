@@ -14,4 +14,9 @@ tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_CorrelationVector", "Win32_UI_Shell"] }
+windows = { workspace = true, features = [
+    "Win32_Security_Authorization",
+    "Win32_System_CorrelationVector",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }

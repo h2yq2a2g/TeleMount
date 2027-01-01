@@ -233,18 +233,43 @@ pub fn list_drives() -> Result<Vec<DriveInfo>> {
 /// with [`TmError::NotNtfs`].
 #[cfg(windows)]
 pub fn query_path_filesystem(path: &Path) -> Result<(String, String)> {
+    use windows::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INSUFFICIENT_BUFFER};
     use windows::Win32::Storage::FileSystem::{
         GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
     };
     use windows::core::PCWSTR;
 
     let probe_path = nearest_existing_ancestor(path)?;
-    let wide_path = to_wide_null(&probe_path.to_string_lossy());
-    let mut vol_buf = [0u16; 260];
-    unsafe { GetVolumePathNameW(PCWSTR::from_raw(wide_path.as_ptr()), &mut vol_buf) }
-        .map_err(|e| TmError::InvalidPath(format!("GetVolumePathNameW failed: {e}")))?;
+    let probe_str = crate::sync_root::to_extended_win32_path_str(&probe_path.to_string_lossy());
+    let wide_path = to_wide_null(&probe_str);
 
-    let volume_root = wide_buf_to_string(&vol_buf);
+    // Dynamically size buffer so >260-char paths never fail GetVolumePathNameW.
+    let mut buf_len = wide_path.len().max(260) + 1;
+    let mut vol_buf = vec![0u16; buf_len];
+    loop {
+        match unsafe { GetVolumePathNameW(PCWSTR::from_raw(wide_path.as_ptr()), &mut vol_buf) } {
+            Ok(()) => break,
+            Err(e) => {
+                let code = (e.code().0 as u32) & 0xFFFF;
+                if (code == ERROR_INSUFFICIENT_BUFFER.0 || code == ERROR_FILENAME_EXCED_RANGE.0)
+                    && buf_len < 32_768
+                {
+                    buf_len = (buf_len * 2).min(32_768);
+                    vol_buf.resize(buf_len, 0);
+                    continue;
+                }
+                return Err(TmError::InvalidPath(format!(
+                    "GetVolumePathNameW failed: {e}"
+                )));
+            }
+        }
+    }
+
+    let raw_vol = wide_buf_to_string(&vol_buf);
+    let volume_root = raw_vol
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw_vol)
+        .to_string();
     let wide_vol = to_wide_null(&volume_root);
     let drive_type = unsafe { GetDriveTypeW(PCWSTR::from_raw(wide_vol.as_ptr())) };
     if drive_type == DRIVE_REMOTE_TYPE || !is_supported_local_drive_type(drive_type) {
@@ -353,5 +378,13 @@ mod tests {
         // System temp directory on Windows is NTFS; validation should succeed even for a non-existent child path.
         let child = std::env::temp_dir().join("tm-cfapi-nonexistent-subdir-check");
         assert!(validate_ntfs_path(&child).is_ok());
+
+        // Long (>260 chars) nested path should also probe cleanly via dynamically sized GetVolumePathNameW.
+        let mut long_path = std::env::temp_dir();
+        for i in 0..12 {
+            long_path.push(format!("tm-long-segment-{i:02}-abcdefghijklmnopqrstuvwxyz"));
+        }
+        assert!(long_path.to_string_lossy().len() > 260);
+        assert!(validate_ntfs_path(&long_path).is_ok());
     }
 }

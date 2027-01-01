@@ -169,8 +169,12 @@ impl Drop for EchoGuard {
         };
         if let Some(entry) = map.get_mut(&self.key) {
             entry.active = entry.active.saturating_sub(1);
-            let deadline = Instant::now() + self.grace;
+            let now = Instant::now();
+            let deadline = now + self.grace;
             entry.expires_at = entry.expires_at.max(deadline);
+            if entry.active == 0 && entry.expires_at <= now {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -222,5 +226,19 @@ mod tests {
         assert!(sup.is_suppressed("docs/sub/file.txt"));
         std::thread::sleep(Duration::from_millis(90));
         assert!(!sup.is_suppressed("docs/sub/file.txt"));
+    }
+
+    #[test]
+    fn zero_grace_exact_guard_never_suppresses_children_or_lingers_after_drop() {
+        let sup = EchoSuppressor::new();
+        {
+            let _g = sup.suppress("MyDocs", Duration::ZERO);
+            assert!(sup.is_suppressed("mydocs"));
+            assert!(!sup.is_suppressed("mydocs/a.txt"));
+            assert!(!sup.is_suppressed("mydocs/nested/b.txt"));
+        }
+        // Immediately unsuppressed after drop (zero trailing grace).
+        assert!(!sup.is_suppressed("mydocs"));
+        assert!(!sup.is_suppressed("mydocs/a.txt"));
     }
 }

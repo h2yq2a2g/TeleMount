@@ -25,7 +25,8 @@ pub mod transport;
 pub mod types;
 
 pub use error::{
-    file_migrate_dc_id, flood_wait_seconds, is_file_ref_expired, is_tm_file_ref_expired,
+    file_migrate_dc_id, flood_wait_seconds, is_channel_invalid_error,
+    is_file_location_refreshable, is_file_ref_expired, is_tm_file_ref_expired,
     is_transient_rpc_error, is_unauthorized, map_invocation_error, map_sign_in_error,
     migrate_dc_id, rpc_flood_wait_seconds,
 };

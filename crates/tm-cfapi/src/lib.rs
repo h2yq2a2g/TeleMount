@@ -40,12 +40,14 @@ pub use readahead::{
     ReadAheadStats, align_range_to_blocks, block_index_for_offset, split_block_ranges,
 };
 pub use sidebar::{
-    TELEMOUNT_CLSID, TELEMOUNT_DISPLAY_NAME, is_explorer_sidebar_registered,
-    register_explorer_sidebar, unregister_explorer_sidebar,
+    TELEMOUNT_CLSID, TELEMOUNT_DISPLAY_NAME, TELEMOUNT_SYNC_ROOT_ID, format_provider_guid,
+    is_explorer_sidebar_registered, is_sync_root_manager_registered, register_explorer_sidebar,
+    register_sync_root_manager, sync_root_manager_provider_id, sync_root_manager_subkey,
+    unregister_explorer_sidebar, unregister_sync_root_manager,
 };
 pub use sync_root::{
-    SyncRootConfig, SyncRootHandle, TELEMOUNT_PROVIDER_ID, register_sync_root,
-    unregister_sync_root,
+    DirtyLocalEntry, SyncRootConfig, SyncRootHandle, TELEMOUNT_PROVIDER_ID, register_sync_root,
+    scan_dirty_local_entries_at, unregister_sync_root,
 };
 pub use watcher::{SyncRootWatcher, is_in_sync_placeholder, normalize_sync_root_rel_path};
 

@@ -4,10 +4,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
 use tm_core::{
-    Blob, BlobId, BlobReplica, Node, NodeId, NodeVersion, Result, TM2B_SALT_SIZE, TmError,
-    VersionExtent, VersionId,
+    AccountId, Blob, BlobId, BlobReplica, Node, NodeId, NodeVersion, Result, TM2B_SALT_SIZE,
+    TmError, VaultSettings, VersionExtent, VersionId,
 };
 use tm_crypto::{
     MasterKeys, MetadataKind, open_metadata, open_metadata_with_passphrase, seal_metadata,
@@ -15,11 +16,70 @@ use tm_crypto::{
 
 use crate::Database;
 use crate::blobs::{BLOB_COLS, row_to_blob};
-use crate::catalog::{row_to_extent, row_to_node, row_to_version};
-use crate::local::{load_vault_settings_conn, load_watermark_msg_id_conn, save_vault_settings_conn};
-use crate::replicas::row_to_replica;
+use crate::catalog::{parse_id, row_to_extent, row_to_node, row_to_version};
+use crate::local::{
+    load_vault_settings_conn, load_watermark_msg_id_conn, observe_lamport_clock_conn,
+    save_vault_settings_conn,
+};
+use crate::replicas::{
+    KEY_SNAPSHOT_PRIMARY_CHANNEL_ID, promote_channel_replicas_as_primary_conn,
+    remap_replicas_for_channel_conn, row_to_replica_with_channel,
+};
 use crate::schema::{map_sql_err, seed_root_and_defaults, unix_now_ms};
-use crate::types::{CatalogSnapshot, SNAPSHOT_PAYLOAD_VERSION, SnapshotImportReport};
+use crate::types::{
+    BlobReplicaWithChannel, CatalogSnapshot, SNAPSHOT_PAYLOAD_VERSION, SnapshotImportReport,
+};
+
+const SNAPSHOT_PAYLOAD_VERSION_V1: u16 = 1;
+
+/// Legacy v1.0.0 snapshot payload kept strictly for backwards-compatible `.tm2db` decoding.
+#[derive(Debug, Deserialize)]
+struct CatalogSnapshotV1 {
+    schema_version: u16,
+    watermark_msg_id: i64,
+    exported_at: i64,
+    nodes: Vec<Node>,
+    node_versions: Vec<NodeVersion>,
+    blobs: Vec<Blob>,
+    version_extents: Vec<VersionExtent>,
+    blob_replicas: Vec<BlobReplica>,
+    vault_settings: VaultSettings,
+}
+
+fn decode_snapshot_payload(plain: &[u8]) -> Result<CatalogSnapshot> {
+    let (version, _) = postcard::take_from_bytes::<u16>(plain)
+        .map_err(|e| TmError::Serialization(format!("postcard snapshot version decode: {e}")))?;
+    match version {
+        SNAPSHOT_PAYLOAD_VERSION => postcard::from_bytes::<CatalogSnapshot>(plain)
+            .map_err(|e| TmError::Serialization(format!("postcard snapshot v2 decode: {e}"))),
+        SNAPSHOT_PAYLOAD_VERSION_V1 => {
+            let v1: CatalogSnapshotV1 = postcard::from_bytes(plain)
+                .map_err(|e| TmError::Serialization(format!("postcard snapshot v1 decode: {e}")))?;
+            Ok(CatalogSnapshot {
+                schema_version: v1.schema_version,
+                watermark_msg_id: v1.watermark_msg_id,
+                exported_at: v1.exported_at,
+                primary_channel_id: 0,
+                nodes: v1.nodes,
+                node_versions: v1.node_versions,
+                blobs: v1.blobs,
+                version_extents: v1.version_extents,
+                blob_replicas: v1
+                    .blob_replicas
+                    .into_iter()
+                    .map(|replica| BlobReplicaWithChannel {
+                        replica,
+                        channel_id: 0,
+                    })
+                    .collect(),
+                vault_settings: v1.vault_settings,
+            })
+        }
+        other => Err(TmError::InvalidFormat(format!(
+            "unsupported snapshot schema version: {other}"
+        ))),
+    }
+}
 
 impl Database {
     /// Exports the 6 catalog tables into a `postcard` payload sealed with Zstd + `MetaKey` AES-256-GCM.
@@ -61,11 +121,28 @@ impl Database {
                 None => load_watermark_msg_id_conn(&tx)?,
             };
 
-            // Only export committed blobs (tg_msg_id > 0) so restored DBs never contain ghost files.
+            let primary_channel_id: i64 = tx
+                .query_row(
+                    "SELECT channel_id FROM accounts WHERE role = 'primary' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .unwrap_or(0);
+
+            // Export committed blobs (tg_msg_id > 0) AND replica-backed blobs (e.g. after partial
+            // backup promotion cleared primary tg_msg_id = 0), while excluding uncommitted staged packs.
             let blobs: Vec<Blob> = {
                 let mut stmt = tx
                     .prepare(&format!(
-                        "SELECT {BLOB_COLS} FROM blobs WHERE tg_msg_id > 0 ORDER BY created_at ASC"
+                        "SELECT {BLOB_COLS} FROM blobs b
+                         WHERE b.tg_msg_id > 0
+                            OR EXISTS (
+                                SELECT 1 FROM blob_replicas br
+                                WHERE br.blob_id = b.blob_id AND br.replica_msg_id > 0
+                            )
+                         ORDER BY b.created_at ASC"
                     ))
                     .map_err(map_sql_err)?;
                 let rows = stmt.query_map([], row_to_blob).map_err(map_sql_err)?;
@@ -160,18 +237,25 @@ impl Database {
                 nodes.push(node);
             }
 
-            let blob_replicas: Vec<BlobReplica> = {
+            let blob_replicas: Vec<BlobReplicaWithChannel> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref
-                         FROM blob_replicas ORDER BY account_id ASC, blob_id ASC",
+                        "SELECT br.account_id, br.blob_id, br.replica_msg_id, br.tg_file_id,
+                                br.tg_access_hash, br.tg_dc_id, br.tg_file_ref,
+                                CASE WHEN br.channel_id != 0 THEN br.channel_id
+                                     ELSE COALESCE((SELECT a.channel_id FROM accounts a WHERE a.account_id = br.account_id), 0)
+                                END
+                         FROM blob_replicas br
+                         ORDER BY br.account_id ASC, br.blob_id ASC",
                     )
                     .map_err(map_sql_err)?;
-                let rows = stmt.query_map([], row_to_replica).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map([], row_to_replica_with_channel)
+                    .map_err(map_sql_err)?;
                 let mut out = Vec::new();
                 for row in rows {
                     let rep = row.map_err(map_sql_err)?;
-                    if committed_blob_ids.contains(&rep.blob_id) {
+                    if committed_blob_ids.contains(&rep.replica.blob_id) {
                         out.push(rep);
                     }
                 }
@@ -184,6 +268,7 @@ impl Database {
                 schema_version: SNAPSHOT_PAYLOAD_VERSION,
                 watermark_msg_id,
                 exported_at: unix_now_ms(),
+                primary_channel_id,
                 nodes,
                 node_versions,
                 blobs,
@@ -211,9 +296,22 @@ impl Database {
         bytes: &[u8],
         passphrase: &str,
     ) -> Result<SnapshotImportReport> {
+        self.import_catalog_snapshot_for_channel(bytes, passphrase, None)
+    }
+
+    /// Decrypts a `.tm2db` snapshot using `passphrase`, atomically replaces ONLY the 6 catalog tables,
+    /// remaps `blob_replicas.account_id` to local accounts by `channel_id`, and—when restoring from
+    /// a Backup channel (`restore_channel_id` matches a replica channel rather than the snapshot's
+    /// primary channel)—atomically promotes that channel's replicas into `blobs`.
+    pub fn import_catalog_snapshot_for_channel(
+        &self,
+        bytes: &[u8],
+        passphrase: &str,
+        restore_channel_id: Option<i64>,
+    ) -> Result<SnapshotImportReport> {
         let (_, master_keys, vault_salt, plain) =
             open_metadata_with_passphrase(Some(MetadataKind::Snapshot), passphrase, bytes)?;
-        self.apply_snapshot_bytes(&plain, master_keys, vault_salt)
+        self.apply_snapshot_bytes(&plain, master_keys, vault_salt, restore_channel_id)
     }
 
     /// Decrypts a `.tm2db` snapshot with already-derived `MasterKeys` and atomically replaces ONLY catalog tables.
@@ -222,10 +320,21 @@ impl Database {
         bytes: &[u8],
         master_keys: &MasterKeys,
     ) -> Result<SnapshotImportReport> {
+        self.import_catalog_snapshot_with_keys_for_channel(bytes, master_keys, None)
+    }
+
+    /// Decrypts a `.tm2db` snapshot with already-derived `MasterKeys`, remapping replicas by
+    /// `channel_id` and promoting `restore_channel_id` if restoring from a Backup channel.
+    pub fn import_catalog_snapshot_with_keys_for_channel(
+        &self,
+        bytes: &[u8],
+        master_keys: &MasterKeys,
+        restore_channel_id: Option<i64>,
+    ) -> Result<SnapshotImportReport> {
         let (_, vault_salt, plain) =
             open_metadata(Some(MetadataKind::Snapshot), master_keys, bytes)?;
         let keys_copy = MasterKeys::from_master_key(*master_keys.master_key());
-        self.apply_snapshot_bytes(&plain, keys_copy, vault_salt)
+        self.apply_snapshot_bytes(&plain, keys_copy, vault_salt, restore_channel_id)
     }
 
     fn apply_snapshot_bytes(
@@ -233,15 +342,9 @@ impl Database {
         plain: &[u8],
         master_keys: MasterKeys,
         vault_salt: [u8; TM2B_SALT_SIZE],
+        restore_channel_id: Option<i64>,
     ) -> Result<SnapshotImportReport> {
-        let snapshot: CatalogSnapshot = postcard::from_bytes(plain)
-            .map_err(|e| TmError::Serialization(format!("postcard snapshot decode: {e}")))?;
-        if snapshot.schema_version != SNAPSHOT_PAYLOAD_VERSION {
-            return Err(TmError::InvalidFormat(format!(
-                "unsupported snapshot schema version: {}",
-                snapshot.schema_version
-            )));
-        }
+        let snapshot = decode_snapshot_payload(plain)?;
 
         let mut conn = self.lock()?;
         let tx = conn
@@ -283,11 +386,12 @@ impl Database {
             .map_err(map_sql_err)?;
         }
 
-        for rep in &snapshot.blob_replicas {
+        for item in &snapshot.blob_replicas {
+            let rep = &item.replica;
             tx.execute(
                 "INSERT INTO blob_replicas
-                 (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     rep.account_id.to_hyphenated(),
                     rep.blob_id.to_hyphenated(),
@@ -296,6 +400,7 @@ impl Database {
                     rep.tg_access_hash,
                     rep.tg_dc_id,
                     rep.tg_file_ref.as_slice(),
+                    item.channel_id,
                 ],
             )
             .map_err(map_sql_err)?;
@@ -397,6 +502,83 @@ impl Database {
 
         save_vault_settings_conn(&tx, &snapshot.vault_settings, snapshot.exported_at)?;
         seed_root_and_defaults(&tx)?;
+
+        // Advance local Lamport clock past the highest imported node clock so subsequent
+        // moves/deletes/restores from a restored PC are never dropped as stale by peers.
+        let max_lamport = snapshot
+            .nodes
+            .iter()
+            .map(|n| n.lamport_clock)
+            .max()
+            .unwrap_or(0);
+        observe_lamport_clock_conn(&tx, max_lamport)?;
+
+        if snapshot.primary_channel_id != 0 {
+            tx.execute(
+                "INSERT INTO local_config (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![
+                    KEY_SNAPSHOT_PRIMARY_CHANNEL_ID,
+                    snapshot.primary_channel_id.to_string()
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        // If restoring from a Backup channel (matching a replica channel rather than the snapshot's
+        // original primary channel), promote that channel's replicas into `blobs` automatically.
+        let effective_restore_ch = match restore_channel_id.filter(|&c| c != 0) {
+            Some(ch) => Some(ch),
+            None => tx
+                .query_row(
+                    "SELECT channel_id FROM accounts WHERE role = 'primary' AND channel_id != 0 LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?,
+        };
+        if let Some(restore_ch) = effective_restore_ch
+            && restore_ch != 0
+            && restore_ch != snapshot.primary_channel_id
+        {
+            let has_matching_replicas: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM blob_replicas WHERE channel_id = ?1 AND replica_msg_id > 0)",
+                    [restore_ch],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if has_matching_replicas {
+                promote_channel_replicas_as_primary_conn(
+                    &tx,
+                    restore_ch,
+                    snapshot.primary_channel_id,
+                )?;
+            }
+        }
+
+        // Remap `blob_replicas.account_id` to local account IDs by stable Telegram `channel_id`.
+        let local_accounts: Vec<(AccountId, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT account_id, channel_id FROM accounts WHERE channel_id != 0")
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let s: String = r.get(0)?;
+                    let ch: i64 = r.get(1)?;
+                    Ok((parse_id::<AccountId>(&s, "account_id")?, ch))
+                })
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sql_err)?);
+            }
+            out
+        };
+        for (acc_id, ch_id) in local_accounts {
+            remap_replicas_for_channel_conn(&tx, ch_id, acc_id)?;
+        }
 
         tx.commit().map_err(map_sql_err)?;
 

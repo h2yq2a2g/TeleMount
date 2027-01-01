@@ -93,6 +93,7 @@ pub struct ChannelInfo {
     pub is_broadcast: bool,
     pub is_megagroup: bool,
     pub is_creator: bool,
+    pub can_post: bool,
 }
 
 impl ChannelInfo {
@@ -302,11 +303,16 @@ impl fmt::Debug for AccountCredentials {
     }
 }
 
+/// Telegram `upload.getFile` chunk boundary (1 MiB): a single request must never cross it.
+pub const TG_GET_FILE_BOUNDARY_BYTES: u64 = 1024 * 1024;
+
 /// Computes an aligned `upload.getFile` window for any arbitrary `(offset, limit)` request.
 ///
 /// Returns `(aligned_offset, aligned_limit, slice_start, slice_len)`:
 /// - `aligned_offset` is rounded down to a 4 KiB boundary (`precise = true`).
-/// - `aligned_limit` is rounded up to a 4 KiB multiple and clamped to `4 KiB..=512 KiB`.
+/// - `aligned_limit` is a `4 KiB..=512 KiB` power-of-two divisor of `1 MiB` (`1_048_576 % limit == 0`)
+///   clamped so `[aligned_offset, aligned_offset + aligned_limit)` never crosses a 1 MiB boundary
+///   (`aligned_offset / 1_048_576 == (aligned_offset + aligned_limit - 1) / 1_048_576`).
 /// - `slice_start` is `offset - aligned_offset`.
 /// - `slice_len` is how many requested bytes can be satisfied from this single RPC response.
 pub fn align_get_file_window(offset: u64, limit: usize) -> (u64, i32, usize, usize) {
@@ -321,15 +327,22 @@ pub fn align_get_file_window(offset: u64, limit: usize) -> (u64, i32, usize, usi
     let aligned_offset = (offset / align) * align;
     let slice_start = (offset - aligned_offset) as usize;
 
-    // Total bytes needed from `aligned_offset` to cover the request (capped to 1 RPC chunk).
-    let needed = (slice_start as u64).saturating_add(limit as u64);
-    let capped_needed = needed.min(max_chunk);
-    let aligned_limit = capped_needed.div_ceil(align).saturating_mul(align);
-    let aligned_limit = aligned_limit.clamp(align, max_chunk) as usize;
+    // Telegram requires `offset / 1 MiB == (offset + limit - 1) / 1 MiB` and `1 MiB % limit == 0`.
+    let rem_in_1mib = (TG_GET_FILE_BOUNDARY_BYTES - (aligned_offset % TG_GET_FILE_BOUNDARY_BYTES))
+        .min(max_chunk);
+    let max_pow2_limit =
+        (1u64 << (u64::BITS - 1 - rem_in_1mib.leading_zeros())).clamp(align, max_chunk);
 
-    let slice_len = aligned_limit
-        .saturating_sub(slice_start)
-        .min(limit);
+    // Total bytes needed from `aligned_offset` to cover the request (rounded up to a power-of-two
+    // divisor of 1 MiB in `4 KiB..=512 KiB`, then clamped within the current 1 MiB chunk).
+    let needed = (slice_start as u64).saturating_add(limit as u64);
+    let desired_pow2 = needed
+        .clamp(align, max_chunk)
+        .next_power_of_two()
+        .min(max_chunk);
+    let aligned_limit = desired_pow2.min(max_pow2_limit) as usize;
+
+    let slice_len = aligned_limit.saturating_sub(slice_start).min(limit);
 
     (aligned_offset, aligned_limit as i32, slice_start, slice_len)
 }
@@ -361,6 +374,105 @@ mod tests {
 
         // Zero-length read.
         assert_eq!(align_get_file_window(5000, 0), (4096, 4096, 0, 0));
+    }
+
+    fn assert_tg_get_file_invariants(offset: u64, limit: usize) -> (u64, i32, usize, usize) {
+        let (aligned_offset, aligned_limit, slice_start, slice_len) =
+            align_get_file_window(offset, limit);
+        let lim_u64 = u64::try_from(aligned_limit).expect("positive aligned_limit");
+        assert_eq!(
+            aligned_offset % MIN_DOWNLOAD_CHUNK_SIZE as u64,
+            0,
+            "aligned_offset {aligned_offset} not 4 KiB aligned for ({offset}, {limit})"
+        );
+        assert!(
+            lim_u64 >= MIN_DOWNLOAD_CHUNK_SIZE as u64 && lim_u64 <= MAX_DOWNLOAD_CHUNK_SIZE as u64,
+            "aligned_limit {lim_u64} out of 4 KiB..=512 KiB for ({offset}, {limit})"
+        );
+        assert!(
+            lim_u64.is_power_of_two(),
+            "aligned_limit {lim_u64} is not a power of two for ({offset}, {limit})"
+        );
+        assert_eq!(
+            TG_GET_FILE_BOUNDARY_BYTES % lim_u64,
+            0,
+            "1 MiB not divisible by aligned_limit {lim_u64} for ({offset}, {limit})"
+        );
+        assert_eq!(
+            aligned_offset / TG_GET_FILE_BOUNDARY_BYTES,
+            (aligned_offset + lim_u64 - 1) / TG_GET_FILE_BOUNDARY_BYTES,
+            "window [{aligned_offset}, {}) crosses 1 MiB boundary for ({offset}, {limit})",
+            aligned_offset + lim_u64
+        );
+        assert!(slice_start + slice_len <= aligned_limit as usize);
+        if limit > 0 {
+            assert_eq!(offset - aligned_offset, slice_start as u64);
+            assert!(slice_len > 0, "must make forward progress for ({offset}, {limit})");
+            assert!(slice_len <= limit);
+        } else {
+            assert_eq!((slice_start, slice_len), (0, 0));
+        }
+        (aligned_offset, aligned_limit, slice_start, slice_len)
+    }
+
+    fn simulate_chunk_loop(offset: u64, limit: usize) -> usize {
+        let mut cur = offset;
+        let mut remaining = limit;
+        let mut steps = 0usize;
+        while remaining > 0 {
+            let (_off, _lim, _start, slice_len) = assert_tg_get_file_invariants(cur, remaining);
+            cur = cur.checked_add(slice_len as u64).unwrap();
+            remaining -= slice_len;
+            steps += 1;
+            assert!(steps <= 64, "too many steps for ({offset}, {limit})");
+        }
+        assert_eq!(cur, offset + limit as u64);
+        steps
+    }
+
+    #[test]
+    fn align_get_file_window_enforces_1mib_boundary_and_divisors() {
+        // 17 MiB TM2B block 264: 64 B header + 264 * (65536 + 16) = 17_305_792.
+        let (off, lim, start, len) = assert_tg_get_file_invariants(17_305_792, 524_288);
+        assert_eq!(off, 17_305_600);
+        assert_eq!(lim, 262_144);
+        assert_eq!(start, 192);
+        assert_eq!(len, 262_144 - 192);
+        assert!(simulate_chunk_loop(17_305_792, 524_288) > 1);
+
+        // 256 KiB TM2B block 3 (32 B header + 3 * 262_160 = 786_512, len = 262_160).
+        let (off, lim, start, len) = assert_tg_get_file_invariants(786_512, 262_160);
+        assert_eq!(off, 786_432);
+        assert_eq!(lim, 262_144);
+        assert_eq!(start, 80);
+        assert_eq!(len, 262_144 - 80);
+        assert_eq!(simulate_chunk_loop(786_512, 262_160), 2);
+
+        // Pack entry straddling the 1 MiB boundary.
+        let (off, lim, start, len) = assert_tg_get_file_invariants(1_048_550, 64);
+        assert_eq!(off, 1_044_480);
+        assert_eq!(lim, 4096);
+        assert_eq!(start, 4070);
+        assert_eq!(len, 26);
+        assert_eq!(simulate_chunk_loop(1_048_550, 64), 2);
+
+        // Large offsets (e.g. > 2 GiB file near a 1 MiB boundary) and small offsets.
+        let base_2gib: u64 = 2 * 1024 * 1024 * 1024;
+        simulate_chunk_loop(base_2gib - 12_345, 700_000);
+        simulate_chunk_loop(base_2gib - 1, 2);
+        simulate_chunk_loop(0, 1);
+        simulate_chunk_loop(1, 3 * 1024 * 1024 + 777);
+
+        // Exhaustive sweep across every 4 KiB page in a 1 MiB chunk with representative lengths.
+        for page in 0..(TG_GET_FILE_BOUNDARY_BYTES / MIN_DOWNLOAD_CHUNK_SIZE as u64) {
+            let page_base = page * MIN_DOWNLOAD_CHUNK_SIZE as u64;
+            for delta in [0u64, 1, 2048, 4095] {
+                let off = page_base + delta;
+                for len in [0usize, 1, 64, 4096, 12_000, 65_536, 262_160, 524_288, 1_500_000] {
+                    assert_tg_get_file_invariants(off, len);
+                }
+            }
+        }
     }
 
     #[test]

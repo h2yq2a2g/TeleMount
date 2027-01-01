@@ -62,16 +62,39 @@ impl TrashManager {
             .unwrap_or_default()
     }
 
-    /// Deletes `node_id` following the Single Trash policy:
+    /// Deletes `node_id` following the Single Trash policy and emitting `RemoteChangeEvent`
+    /// notifications so CfApi updates local placeholders (used by UI / LocalSync / remote callers).
     /// - Temp/junk files (`~$*`, `*.tmp`, `*.part`, `Thumbs.db`, etc.) or never-synced dirty files
     ///   are permanently removed immediately (never polluting Trash or Telegram).
     /// - Synced files/directories are soft-deleted (`deleted_at = now`, `orig_parent_id`).
     pub fn delete_node(&self, node_id: NodeId) -> Result<DeleteOutcome> {
+        self.delete_node_with_hook(node_id, true)
+    }
+
+    /// Deletes `node_id` originating from a local Explorer/CfApi delete or move-out-of-sync-root,
+    /// suppressing the `RemoteChangeEvent` callback so CfApi does not delete the folder/file on disk
+    /// before `ACK_RENAME`/`ACK_DELETE` completes.
+    pub fn delete_node_local(&self, node_id: NodeId) -> Result<DeleteOutcome> {
+        self.delete_node_with_hook(node_id, false)
+    }
+
+    /// Deletes `node_id` following the Single Trash policy, optionally emitting `RemoteChangeEvent`.
+    pub fn delete_node_with_hook(
+        &self,
+        node_id: NodeId,
+        emit_remote_hook: bool,
+    ) -> Result<DeleteOutcome> {
         let node = self
             .db
             .get_node(node_id)?
             .ok_or_else(|| TmError::NotFound(format!("node {node_id}")))?;
-        let rel_path = self.capture_rel_path(node_id);
+        let was_active =
+            node.deleted_at.is_none() && self.db.is_node_active(node_id).unwrap_or(false);
+        let rel_path = if emit_remote_hook && was_active {
+            self.capture_rel_path(node_id)
+        } else {
+            String::new()
+        };
         let now_ms = unix_now_ms();
         let local_state = self.db.get_local_node_state(node_id)?;
         let never_synced_dirty = !node.is_dir
@@ -95,7 +118,7 @@ impl TrashManager {
                 )?;
             }
             let _ = self.db.purge_orphan_blobs_and_enqueue_deletes(now_ms)?;
-            if !rel_path.is_empty() {
+            if emit_remote_hook && was_active && !rel_path.is_empty() {
                 self.emit(RemoteChangeEvent::HardDeleted {
                     node_id,
                     rel_path,
@@ -122,7 +145,7 @@ impl TrashManager {
             None,
             Some(node_id),
         );
-        if !rel_path.is_empty() {
+        if emit_remote_hook && was_active && !rel_path.is_empty() {
             self.emit(RemoteChangeEvent::SoftDeleted {
                 node_id,
                 rel_path,
@@ -202,10 +225,28 @@ impl TrashManager {
     }
 
     /// Permanently deletes a single node, emits `HardDelete` OpLog, and purges zero-ref blobs.
+    ///
+    /// Never emits `RemoteChangeEvent::HardDeleted` when the node was already trashed (`deleted_at.is_some()`)
+    /// or inside a trashed folder, preventing unlinking an active same-named file or folder on disk.
     pub fn hard_delete(&self, node_id: NodeId) -> Result<OrphanPurgeResult> {
+        self.hard_delete_with_hook(node_id, true)
+    }
+
+    /// Permanently deletes a single node with an explicit `emit_remote_hook` toggle.
+    pub fn hard_delete_with_hook(
+        &self,
+        node_id: NodeId,
+        emit_remote_hook: bool,
+    ) -> Result<OrphanPurgeResult> {
         let now_ms = unix_now_ms();
         let existing = self.db.get_node(node_id)?;
-        let rel_path = self.capture_rel_path(node_id);
+        let was_active = existing.as_ref().is_some_and(|n| n.deleted_at.is_none())
+            && self.db.is_node_active(node_id).unwrap_or(false);
+        let rel_path = if emit_remote_hook && was_active {
+            self.capture_rel_path(node_id)
+        } else {
+            String::new()
+        };
         let is_dir = existing.as_ref().is_some_and(|n| n.is_dir);
         let name = existing
             .map(|n| n.name)
@@ -227,7 +268,7 @@ impl TrashManager {
             Some(format!("{} orphan blob(s) queued", purge.deleted_blobs)),
             Some(node_id),
         );
-        if !rel_path.is_empty() && !deleted_ids.is_empty() {
+        if emit_remote_hook && was_active && !rel_path.is_empty() && !deleted_ids.is_empty() {
             self.emit(RemoteChangeEvent::HardDeleted {
                 node_id,
                 rel_path,
@@ -238,17 +279,11 @@ impl TrashManager {
     }
 
     /// Permanently empties all entries in Trash and purges newly orphaned blobs.
+    ///
+    /// Never emits `RemoteChangeEvent::HardDeleted` because every trashed entry already had
+    /// its disk placeholder removed on `SoftDelete`.
     pub fn empty_trash(&self) -> Result<EmptyTrashResult> {
         let now_ms = unix_now_ms();
-        let captured: Vec<(NodeId, String, bool)> = self
-            .db
-            .list_trash()?
-            .into_iter()
-            .map(|n| {
-                let rel = self.capture_rel_path(n.node_id);
-                (n.node_id, rel, n.is_dir)
-            })
-            .collect();
         let deleted_ids = self.db.empty_trash_returning_ids()?;
         let _ = self.db.delete_local_node_states_for_ids(&deleted_ids);
         for &id in &deleted_ids {
@@ -263,15 +298,6 @@ impl TrashManager {
         }
         let purge = self.db.purge_orphan_blobs_and_enqueue_deletes(now_ms)?;
         let removed_items = deleted_ids.len() as u64;
-        for (node_id, rel_path, is_dir) in captured {
-            if !rel_path.is_empty() && deleted_ids.contains(&node_id) {
-                self.emit(RemoteChangeEvent::HardDeleted {
-                    node_id,
-                    rel_path,
-                    is_dir,
-                });
-            }
-        }
         if removed_items > 0 || purge.deleted_blobs > 0 {
             self.activity.record(
                 ActivityKind::Delete,
@@ -287,6 +313,9 @@ impl TrashManager {
     }
 
     /// Automatically hard-deletes trashed entries older than `vault_settings.trash_retention_days`.
+    ///
+    /// Never emits `RemoteChangeEvent::HardDeleted` because expired Trash entries already had
+    /// their disk placeholders removed on `SoftDelete`.
     pub fn purge_expired_trash(&self) -> Result<OrphanPurgeResult> {
         let settings = self.db.load_vault_settings()?;
         if settings.trash_retention_days == 0 {
@@ -298,17 +327,13 @@ impl TrashManager {
         }
         let now_ms = unix_now_ms();
         let cutoff = now_ms.saturating_sub((settings.trash_retention_days as i64) * 86_400_000);
-        let expired: Vec<(Node, String)> = self
+        let expired: Vec<Node> = self
             .db
             .list_trash()?
             .into_iter()
             .filter(|n| n.deleted_at.is_some_and(|ts| ts < cutoff))
-            .map(|n| {
-                let rel = self.capture_rel_path(n.node_id);
-                (n, rel)
-            })
             .collect();
-        for (node, rel_path) in &expired {
+        for node in &expired {
             let deleted_ids = self.db.hard_delete_node_returning_ids(node.node_id)?;
             if !deleted_ids.is_empty() {
                 let _ = self.db.delete_local_node_states_for_ids(&deleted_ids);
@@ -320,13 +345,6 @@ impl TrashManager {
                     },
                     now_ms,
                 )?;
-                if !rel_path.is_empty() {
-                    self.emit(RemoteChangeEvent::HardDeleted {
-                        node_id: node.node_id,
-                        rel_path: rel_path.clone(),
-                        is_dir: node.is_dir,
-                    });
-                }
             }
         }
         self.db.purge_orphan_blobs_and_enqueue_deletes(now_ms)

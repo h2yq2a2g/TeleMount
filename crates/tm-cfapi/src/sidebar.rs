@@ -8,6 +8,34 @@ use tm_core::Result;
 pub const TELEMOUNT_CLSID: &str = "{8B9E6D40-2F7A-4C1B-9A3E-7D5F2C1B8E01}";
 /// Default label shown in the Windows Explorer sidebar.
 pub const TELEMOUNT_DISPLAY_NAME: &str = "TeleMount";
+/// Default `HKCU\...\Explorer\SyncRootManager` subkey name for TeleMount's default provider GUID.
+pub const TELEMOUNT_SYNC_ROOT_ID: &str = "TeleMount!{51A2C9D0-4E8B-47B3-9F6A-2D1E0C8B7A02}";
+
+/// Formats a 16-byte Windows GUID (little-endian Data1/Data2/Data3) as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_provider_guid(b: [u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d2 = u16::from_le_bytes([b[4], b[5]]);
+    let d3 = u16::from_le_bytes([b[6], b[7]]);
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        d1, d2, d3, b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Builds the `HKCU` SyncRootManager subkey path for `provider_key_id`.
+pub fn sync_root_manager_subkey(provider_key_id: &str) -> String {
+    format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{provider_key_id}")
+}
+
+/// Builds the canonical `SyncRootManager` provider key ID (`<ProviderName>!<GUID>`).
+pub fn sync_root_manager_provider_id(provider_name: &str, provider_id: [u8; 16]) -> String {
+    let clean_name = if provider_name.trim().is_empty() {
+        TELEMOUNT_DISPLAY_NAME
+    } else {
+        provider_name.trim()
+    };
+    format!("{clean_name}!{}", format_provider_guid(provider_id))
+}
 
 /// Formats the `DefaultIcon` registry value and returns `(value, is_expand_sz)`.
 pub(crate) fn format_default_icon_spec(
@@ -113,11 +141,174 @@ pub fn register_explorer_sidebar(sync_root: &Path, icon_path: Option<&Path>) -> 
         reg_set_dword(HKEY_CURRENT_USER, &hide_key, TELEMOUNT_CLSID, 1)?;
     }
 
+    // Populate Explorer's SyncRootManager entry alongside the sidebar CLSID so native
+    // cloud status icons and "Always keep on this device" / "Free up space" menus appear.
+    let _ = register_sync_root_manager(
+        TELEMOUNT_SYNC_ROOT_ID,
+        TELEMOUNT_DISPLAY_NAME,
+        sync_root,
+        icon_path,
+    );
+
     notify_explorer_shell();
     Ok(())
 }
 
-/// Removes TeleMount's per-user Explorer Navigation Pane registration (idempotent).
+/// Populates `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\<provider_key_id>`
+/// with `DisplayNameResource`, `IconResource`, `NamespaceCLSID`, `Flags`, and `UserSyncRoots` mapping.
+#[cfg(windows)]
+pub fn register_sync_root_manager(
+    provider_key_id: &str,
+    display_name: &str,
+    sync_root: &Path,
+    icon_path: Option<&Path>,
+) -> Result<()> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ};
+
+    let sync_root_str = sync_root.to_string_lossy();
+    let current_exe = std::env::current_exe().ok();
+    let (icon_spec, icon_expand) = format_default_icon_spec(icon_path, current_exe.as_deref());
+    let icon_reg_type = if icon_expand { REG_EXPAND_SZ } else { REG_SZ };
+
+    let base_key = sync_root_manager_subkey(provider_key_id);
+    reg_set_sz(
+        HKEY_CURRENT_USER,
+        &base_key,
+        Some("DisplayNameResource"),
+        display_name,
+        REG_SZ,
+    )?;
+    reg_set_sz(
+        HKEY_CURRENT_USER,
+        &base_key,
+        Some("IconResource"),
+        &icon_spec,
+        icon_reg_type,
+    )?;
+    reg_set_sz(
+        HKEY_CURRENT_USER,
+        &base_key,
+        Some("NamespaceCLSID"),
+        TELEMOUNT_CLSID,
+        REG_SZ,
+    )?;
+    // Bit 1 (0x02): AllowPinning / cloud menus; Bit 5 (0x20): InSync / cloud status column.
+    reg_set_dword(HKEY_CURRENT_USER, &base_key, "Flags", 0x0000_0022)?;
+    reg_set_dword(HKEY_CURRENT_USER, &base_key, "HydrationPolicy", 1)?;
+    reg_set_dword(HKEY_CURRENT_USER, &base_key, "PopulationPolicy", 2)?;
+    reg_set_dword(HKEY_CURRENT_USER, &base_key, "AllowPinning", 1)?;
+
+    let user_key_name = current_user_sid().unwrap_or_else(|| {
+        std::env::var("USERNAME").unwrap_or_else(|_| "Default".to_string())
+    });
+    let user_roots_key = format!(r"{base_key}\UserSyncRoots");
+    reg_set_sz(
+        HKEY_CURRENT_USER,
+        &user_roots_key,
+        Some(&user_key_name),
+        &sync_root_str,
+        REG_SZ,
+    )?;
+
+    notify_explorer_shell();
+    Ok(())
+}
+
+/// Removes TeleMount's `HKCU\...\Explorer\SyncRootManager\<provider_key_id>` entry (idempotent).
+#[cfg(windows)]
+pub fn unregister_sync_root_manager(provider_key_id: &str) -> Result<()> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    let base_key = sync_root_manager_subkey(provider_key_id);
+    reg_delete_tree(HKEY_CURRENT_USER, &base_key)?;
+    notify_explorer_shell();
+    Ok(())
+}
+
+/// Returns `true` when `HKCU\...\Explorer\SyncRootManager\<provider_key_id>` exists.
+#[cfg(windows)]
+pub fn is_sync_root_manager_registered(provider_key_id: &str) -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey = sync_root_manager_subkey(provider_key_id);
+    let wide = to_wide_null(&subkey);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(wide.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PWSTR;
+
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return None;
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    if !ok || buf.len() < size_of::<TOKEN_USER>() {
+        return None;
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_pwstr = PWSTR::null();
+    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }.is_err() {
+        return None;
+    }
+    let sid_str = unsafe { sid_pwstr.to_string().ok() };
+    if !sid_pwstr.is_null() {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
+        }
+    }
+    sid_str
+}
+
+/// Removes TeleMount's per-user Explorer Navigation Pane & SyncRootManager registration (idempotent).
 #[cfg(windows)]
 pub fn unregister_explorer_sidebar() -> Result<()> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -128,6 +319,10 @@ pub fn unregister_explorer_sidebar() -> Result<()> {
     );
     reg_delete_tree(HKEY_CURRENT_USER, &namespace_key)?;
     reg_delete_tree(HKEY_CURRENT_USER, &clsid_key)?;
+    reg_delete_tree(
+        HKEY_CURRENT_USER,
+        &sync_root_manager_subkey(TELEMOUNT_SYNC_ROOT_ID),
+    )?;
 
     for view in ["NewStartPanel", "ClassicStartMenu"] {
         let hide_key =
@@ -190,6 +385,28 @@ pub fn unregister_explorer_sidebar() -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn is_explorer_sidebar_registered() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn register_sync_root_manager(
+    _provider_key_id: &str,
+    _display_name: &str,
+    _sync_root: &Path,
+    _icon_path: Option<&Path>,
+) -> Result<()> {
+    Err(tm_core::TmError::Configuration(
+        "SyncRootManager registration requires Windows".into(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn unregister_sync_root_manager(_provider_key_id: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn is_sync_root_manager_registered(_provider_key_id: &str) -> bool {
     false
 }
 
@@ -410,5 +627,30 @@ mod tests {
         let (fb, fb_expand) = format_default_icon_spec(None, None);
         assert_eq!(fb, r"%SystemRoot%\system32\imageres.dll,-1043");
         assert!(fb_expand);
+    }
+
+    #[test]
+    fn provider_guid_and_sync_root_manager_key_format_correctly() {
+        let id = sync_root_manager_provider_id("TeleMount", crate::TELEMOUNT_PROVIDER_ID);
+        assert_eq!(id, TELEMOUNT_SYNC_ROOT_ID);
+        assert_eq!(
+            sync_root_manager_subkey(&id),
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\TeleMount!{51A2C9D0-4E8B-47B3-9F6A-2D1E0C8B7A02}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_root_manager_hkcu_roundtrip_cleans_up() {
+        let test_id = format!("TeleMountTest!{}", tm_core::NodeId::new());
+        let dummy_root = std::env::temp_dir().join("tm-srm-test");
+        register_sync_root_manager(&test_id, "TeleMount Test", &dummy_root, None)
+            .expect("register_sync_root_manager");
+        assert!(is_sync_root_manager_registered(&test_id));
+        assert!(current_user_sid().is_some());
+        unregister_sync_root_manager(&test_id).expect("unregister_sync_root_manager");
+        assert!(!is_sync_root_manager_registered(&test_id));
+        // Second unregister is idempotent.
+        unregister_sync_root_manager(&test_id).expect("idempotent unregister");
     }
 }

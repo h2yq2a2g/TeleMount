@@ -43,6 +43,42 @@ pub struct SyncEntryState {
     pub last_synced_at: i64,
 }
 
+/// Classification of a conflict detected during Local Folder Sync reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSyncConflictKind {
+    /// Both local and remote files were modified concurrently (conflict copy created).
+    ModifyVsModify,
+    /// One side deleted a file while the other side modified it (modified side preserved).
+    DeleteVsModify,
+    /// One side is a file and the other side is a directory at the same path.
+    TypeMismatch,
+}
+
+/// Structured details emitted to [`LocalSyncBackend::record_conflict`] whenever a conflict occurs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSyncConflictRecord {
+    pub pair_id: SyncPairId,
+    pub root_node_id: NodeId,
+    /// Slash-normalized relative path of the conflicting entry inside the pair.
+    pub rel_path: String,
+    pub kind: LocalSyncConflictKind,
+    /// Remote node ID of the primary entry (when known).
+    pub node_id: Option<NodeId>,
+    /// Remote node ID of the created conflict copy (populated for `ModifyVsModify`).
+    pub conflict_copy_node_id: Option<NodeId>,
+    /// Relative path of the created conflict copy (populated for `ModifyVsModify`).
+    pub conflict_copy_rel_path: Option<String>,
+    /// `true` when the local side won the original path (`node_id`) and the remote side was
+    /// preserved in `conflict_copy_node_id`; `false` when remote won `node_id` and local was
+    /// preserved in `conflict_copy_node_id`.
+    pub local_won: bool,
+    /// Local device name that detected the conflict.
+    pub device_name: String,
+    /// Human-readable summary describing the conflict.
+    pub detail: String,
+    pub detected_at: i64,
+}
+
 /// Port implemented by `tm-engine` / `tm-db` to drive event-driven Local Folder Sync.
 pub trait LocalSyncBackend: Send + Sync + 'static {
     /// Returns metadata for `rel_path` under `root_node_id`, or `None` if absent.
@@ -116,4 +152,24 @@ pub trait LocalSyncBackend: Send + Sync + 'static {
 
     /// Deletes a persisted baseline entry.
     fn delete_entry(&self, pair_id: SyncPairId, rel_path: &str) -> BoxFuture<Result<()>>;
+
+    /// Records a conflict detected during Local Folder Sync (modify-vs-modify, delete-vs-modify,
+    /// or type mismatch) so it appears in `list_conflicts`, activity logs, and UI notifications.
+    ///
+    /// Default implementation is a no-op (`Ok(())`) so existing trait impls remain backwards-compatible.
+    fn record_conflict(&self, _conflict: LocalSyncConflictRecord) -> BoxFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Renames an existing remote entry under `root_node_id` (e.g. case-only rename `Notes.txt` -> `notes.txt`).
+    ///
+    /// Default implementation is a no-op (`Ok(())`) so existing trait impls remain backwards-compatible.
+    fn rename_remote(
+        &self,
+        _root_node_id: NodeId,
+        _old_rel: &str,
+        _new_rel: &str,
+    ) -> BoxFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }

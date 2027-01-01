@@ -1,19 +1,21 @@
 //! Machine-local tables repository (`local_node_state`, `accounts`, `local_config`,
 //! `upload_checkpoints`, `pending_packs`, `sync_*`, `local_sync_*`, `vault_settings`, stats).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tm_core::{
     AccountId, AccountRecord, AccountRole, ConflictId, ConflictResolution, DeviceId, LocalConfig,
-    LocalNodeState, NodeId, PendingPack, Result, SyncConflict, SyncFolderMode, SyncFolderPair,
-    SyncOp, SyncPairId, SyncState, TM2B_HASH_SIZE, TmError, UploadCheckpoint, VaultSettings,
+    LocalNodeState, NodeId, PACK_FILE_PREFIX, PendingPack, Result, SyncConflict, SyncFolderMode,
+    SyncFolderPair, SyncOp, SyncPairId, SyncState, TM2B_HASH_SIZE, TmError, UploadCheckpoint,
+    VaultSettings,
 };
 
 use crate::Database;
 use crate::catalog::{parse_hash, parse_id, parse_opt_id};
+use crate::replicas::remap_replicas_for_channel_conn;
 use crate::schema::{map_sql_err, unix_now_ms};
-use crate::types::{LocalSyncEntry, SyncAppliedRecord, SyncOutboxEntry, VaultStats};
+use crate::types::{LocalSyncEntry, ROOT_NODE_ID, SyncAppliedRecord, SyncOutboxEntry, VaultStats};
 
 const KEY_LOCAL_CONFIG: &str = "local_config";
 const KEY_WATERMARK_MSG_ID: &str = "last_watermark_msg_id";
@@ -253,26 +255,45 @@ impl Database {
         Ok(out)
     }
 
-    /// Returns LRU dehydration candidates (`synced`, not `pinned`, `hydrated_bytes > 0`) for active files only.
+    /// Returns LRU dehydration candidates (`synced`, not `pinned`, `hydrated_bytes > 0`) for active
+    /// files whose entire ancestor chain up to `ROOT_NODE_ID` is non-trashed.
+    ///
+    /// Pass `limit == 0` to return all matching candidates without a SQL `LIMIT`.
     pub fn list_lru_eviction_candidates(&self, limit: usize) -> Result<Vec<LocalNodeState>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT lns.node_id, lns.sync_state, lns.hydrated_bytes, lns.pinned,
-                        lns.last_access_ns, lns.retry_count, lns.last_error
-                 FROM local_node_state lns
-                 JOIN nodes n ON n.node_id = lns.node_id AND n.is_dir = 0 AND n.deleted_at IS NULL
-                 WHERE lns.sync_state = 'synced' AND lns.pinned = 0 AND lns.hydrated_bytes > 0
-                 ORDER BY lns.last_access_ns ASC
-                 LIMIT ?1",
-            )
-            .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map([limit as i64], row_to_local_state)
-            .map_err(map_sql_err)?;
+        let root_id = ROOT_NODE_ID.to_hyphenated();
+        let base_sql = "WITH RECURSIVE active_nodes(node_id) AS (
+                            SELECT node_id FROM nodes WHERE node_id = ?1 AND deleted_at IS NULL
+                            UNION
+                            SELECT n.node_id FROM nodes n
+                            JOIN active_nodes a ON n.parent_id = a.node_id
+                            WHERE n.deleted_at IS NULL
+                        )
+                        SELECT lns.node_id, lns.sync_state, lns.hydrated_bytes, lns.pinned,
+                               lns.last_access_ns, lns.retry_count, lns.last_error
+                        FROM local_node_state lns
+                        JOIN nodes n ON n.node_id = lns.node_id AND n.is_dir = 0 AND n.deleted_at IS NULL
+                        JOIN active_nodes an ON an.node_id = n.node_id
+                        WHERE lns.sync_state = 'synced' AND lns.pinned = 0 AND lns.hydrated_bytes > 0
+                        ORDER BY lns.last_access_ns ASC";
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(map_sql_err)?);
+        if limit == 0 {
+            let mut stmt = conn.prepare(base_sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([&root_id], row_to_local_state)
+                .map_err(map_sql_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sql_err)?);
+            }
+        } else {
+            let sql = format!("{base_sql} LIMIT ?2");
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&root_id, limit as i64], row_to_local_state)
+                .map_err(map_sql_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sql_err)?);
+            }
         }
         Ok(out)
     }
@@ -315,9 +336,15 @@ impl Database {
     // ---------------------------------------------------------------------
 
     /// Inserts or updates a Telegram account record (secrets must already be DPAPI-encrypted).
+    ///
+    /// For Backup accounts with a configured `channel_id`, also remaps any imported `blob_replicas`
+    /// rows matching that `channel_id` to this `account_id`.
     pub fn upsert_account(&self, account: &AccountRecord) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
             "INSERT INTO accounts
              (account_id, role, label, phone_hint, api_id, dpapi_api_hash, dpapi_session,
               channel_id, channel_access_hash, channel_title, enabled, created_at)
@@ -349,6 +376,10 @@ impl Database {
             ],
         )
         .map_err(map_sql_err)?;
+        if account.role == AccountRole::Backup && account.channel_id != 0 {
+            remap_replicas_for_channel_conn(&tx, account.channel_id, account.account_id)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
         Ok(())
     }
 
@@ -398,14 +429,23 @@ impl Database {
         Ok(out)
     }
 
-    /// Deletes an account record.
+    /// Deletes an account record along with its `blob_replicas` and `pending_tg_deletes` rows.
     pub fn delete_account(&self, account_id: AccountId) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM accounts WHERE account_id = ?1",
-            [account_id.to_hyphenated()],
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let aid = account_id.to_hyphenated();
+        tx.execute("DELETE FROM blob_replicas WHERE account_id = ?1", [&aid])
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM pending_tg_deletes WHERE account_id = ?1",
+            [&aid],
         )
         .map_err(map_sql_err)?;
+        tx.execute("DELETE FROM accounts WHERE account_id = ?1", [&aid])
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
         Ok(())
     }
 
@@ -513,6 +553,12 @@ impl Database {
         )
         .map_err(map_sql_err)?;
         Ok(next)
+    }
+
+    /// Raises the local monotonic Lamport clock to `MAX(local, remote)` and returns the resulting value.
+    pub fn observe_lamport_clock(&self, remote: i64) -> Result<i64> {
+        let conn = self.lock()?;
+        observe_lamport_clock_conn(&conn, remote)
     }
 
     /// Persists catalog `VaultSettings` (exported inside `.tm2db` snapshots).
@@ -681,6 +727,56 @@ impl Database {
         )
         .map_err(map_sql_err)?;
         Ok(())
+    }
+
+    /// Rewrites every `pending_packs.local_path` to `new_packs_dir/<filename>` (used when
+    /// relocating `data_dir` so staged packs remain attached to their migrated files).
+    pub fn rewrite_pending_pack_paths(&self, new_packs_dir: &Path) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let packs: Vec<PendingPack> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT blob_id, local_path, bytes_written, entry_count, sealed, created_at, last_append_at
+                     FROM pending_packs ORDER BY created_at ASC",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], row_to_pending_pack)
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sql_err)?);
+            }
+            out
+        };
+
+        let mut updated = 0usize;
+        for pack in packs {
+            let file_name = pack
+                .local_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| {
+                    std::ffi::OsString::from(format!("{PACK_FILE_PREFIX}{}.bin", pack.blob_id))
+                });
+            let new_path = new_packs_dir.join(file_name);
+            if new_path != pack.local_path {
+                tx.execute(
+                    "UPDATE pending_packs SET local_path = ?2 WHERE blob_id = ?1",
+                    params![
+                        pack.blob_id.to_hyphenated(),
+                        new_path.to_string_lossy().as_ref()
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                updated += 1;
+            }
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(updated)
     }
 
     // ---------------------------------------------------------------------
@@ -1092,22 +1188,44 @@ impl Database {
     // ---------------------------------------------------------------------
 
     /// Computes aggregate catalog, trash, cache, sync, and maintenance statistics in one lock hold.
+    ///
+    /// Uses a recursive active-ancestor CTE rooted at `ROOT_NODE_ID` so descendants of trashed
+    /// directories are never counted as active files, active dirs, cached files, or pinned files.
     pub fn vault_stats(&self) -> Result<VaultStats> {
         let conn = self.lock()?;
+        let root_id = ROOT_NODE_ID.to_hyphenated();
         let (total_files, logical_bytes): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(nv.plain_size), 0)
+                "WITH RECURSIVE active_nodes(node_id) AS (
+                     SELECT node_id FROM nodes WHERE node_id = ?1 AND deleted_at IS NULL
+                     UNION
+                     SELECT n.node_id FROM nodes n
+                     JOIN active_nodes a ON n.parent_id = a.node_id
+                     WHERE n.deleted_at IS NULL
+                 )
+                 SELECT COUNT(*), COALESCE(SUM(nv.plain_size), 0)
                  FROM nodes n
+                 JOIN active_nodes an ON an.node_id = n.node_id
                  LEFT JOIN node_versions nv ON nv.version_id = n.current_version_id
-                 WHERE n.is_dir = 0 AND n.deleted_at IS NULL",
-                [],
+                 WHERE n.is_dir = 0",
+                [&root_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(map_sql_err)?;
         let total_dirs: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM nodes WHERE is_dir = 1 AND deleted_at IS NULL AND parent_id IS NOT NULL",
-                [],
+                "WITH RECURSIVE active_nodes(node_id) AS (
+                     SELECT node_id FROM nodes WHERE node_id = ?1 AND deleted_at IS NULL
+                     UNION
+                     SELECT n.node_id FROM nodes n
+                     JOIN active_nodes a ON n.parent_id = a.node_id
+                     WHERE n.deleted_at IS NULL
+                 )
+                 SELECT COUNT(*)
+                 FROM nodes n
+                 JOIN active_nodes an ON an.node_id = n.node_id
+                 WHERE n.is_dir = 1 AND n.parent_id IS NOT NULL",
+                [&root_id],
                 |r| r.get(0),
             )
             .map_err(map_sql_err)?;
@@ -1146,21 +1264,37 @@ impl Database {
             .map_err(map_sql_err)?;
         let (pinned_files, pinned_bytes): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(lns.hydrated_bytes), 0)
+                "WITH RECURSIVE active_nodes(node_id) AS (
+                     SELECT node_id FROM nodes WHERE node_id = ?1 AND deleted_at IS NULL
+                     UNION
+                     SELECT n.node_id FROM nodes n
+                     JOIN active_nodes a ON n.parent_id = a.node_id
+                     WHERE n.deleted_at IS NULL
+                 )
+                 SELECT COUNT(*), COALESCE(SUM(lns.hydrated_bytes), 0)
                  FROM local_node_state lns
                  JOIN nodes n ON n.node_id = lns.node_id AND n.is_dir = 0 AND n.deleted_at IS NULL
+                 JOIN active_nodes an ON an.node_id = n.node_id
                  WHERE lns.pinned = 1",
-                [],
+                [&root_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(map_sql_err)?;
         let (cached_files, hydrated_unpinned_bytes): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(lns.hydrated_bytes), 0)
+                "WITH RECURSIVE active_nodes(node_id) AS (
+                     SELECT node_id FROM nodes WHERE node_id = ?1 AND deleted_at IS NULL
+                     UNION
+                     SELECT n.node_id FROM nodes n
+                     JOIN active_nodes a ON n.parent_id = a.node_id
+                     WHERE n.deleted_at IS NULL
+                 )
+                 SELECT COUNT(*), COALESCE(SUM(lns.hydrated_bytes), 0)
                  FROM local_node_state lns
                  JOIN nodes n ON n.node_id = lns.node_id AND n.is_dir = 0 AND n.deleted_at IS NULL
+                 JOIN active_nodes an ON an.node_id = n.node_id
                  WHERE lns.pinned = 0 AND lns.hydrated_bytes > 0",
-                [],
+                [&root_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(map_sql_err)?;
@@ -1202,6 +1336,31 @@ pub(crate) fn load_watermark_msg_id_conn(conn: &Connection) -> Result<i64> {
         .map_err(map_sql_err)?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0))
+}
+
+pub(crate) fn observe_lamport_clock_conn(conn: &Connection, remote: i64) -> Result<i64> {
+    let cur: i64 = conn
+        .query_row(
+            "SELECT value FROM local_config WHERE key = ?1",
+            [KEY_LAMPORT_CLOCK],
+            |r| {
+                let s: String = r.get(0)?;
+                Ok(s.parse::<i64>().unwrap_or(0))
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .unwrap_or(0);
+    let updated = cur.max(remote);
+    if updated > cur {
+        conn.execute(
+            "INSERT INTO local_config (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY_LAMPORT_CLOCK, updated.to_string()],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(updated)
 }
 
 pub(crate) fn upsert_upload_checkpoint_conn(conn: &Connection, cp: &UploadCheckpoint) -> Result<()> {

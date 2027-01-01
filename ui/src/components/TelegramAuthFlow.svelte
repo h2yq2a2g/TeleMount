@@ -53,11 +53,20 @@
   let qrExpired = $state(false);
 
   let channels = $state<ChannelSummary[]>([]);
+  let channelSearch = $state('');
   let newChannelTitle = $state('TeleMount Vault');
   let createdChannelId = $state<number | null>(null);
   let loading = $state(false);
   let loadingChannels = $state(false);
   let errorMsg = $state<string | null>(null);
+
+  const filteredChannels = $derived.by(() => {
+    const q = channelSearch.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter(
+      (ch) => ch.title.toLowerCase().includes(q) || String(ch.channelId).includes(q),
+    );
+  });
 
   let pollTimer: number | null = null;
   let tickTimer: number | null = null;
@@ -102,25 +111,26 @@
   });
 
   function parseApiCreds(): { apiId: number; apiHash: string } | null {
-    const num = Number.parseInt(apiIdInput.trim(), 10);
+    const rawId = apiIdInput.trim();
+    const num = Number(rawId);
     const hash = apiHash.trim();
-    if (!Number.isInteger(num) || num <= 0 || hash.length < 8) {
+    if (
+      !/^\d+$/.test(rawId) ||
+      !Number.isSafeInteger(num) ||
+      num <= 0 ||
+      num > 2_147_483_647 ||
+      hash.length < 8
+    ) {
       errorMsg = t.auth.invalidApi;
       return null;
     }
     return { apiId: num, apiHash: hash };
   }
 
-  async function enterChannelPhase(key: string, displayName: string | null, myAttempt: number) {
-    if (destroyed || myAttempt !== attemptId) return;
-    clearTimers();
-    sessionKey = key;
-    authorizedName = displayName;
-    otpCode = '';
-    password = '';
-    newChannelTitle = 'TeleMount Vault';
-    createdChannelId = null;
-    phase = 'channel';
+  async function refreshChannels(targetKey?: string, expectedAttempt?: number) {
+    const key = targetKey ?? sessionKey;
+    const myAttempt = expectedAttempt ?? attemptId;
+    if (!key || destroyed || myAttempt !== attemptId) return;
     loadingChannels = true;
     errorMsg = null;
     try {
@@ -135,6 +145,20 @@
         loadingChannels = false;
       }
     }
+  }
+
+  async function enterChannelPhase(key: string, displayName: string | null, myAttempt: number) {
+    if (destroyed || myAttempt !== attemptId) return;
+    clearTimers();
+    sessionKey = key;
+    authorizedName = displayName;
+    otpCode = '';
+    password = '';
+    channelSearch = '';
+    newChannelTitle = 'TeleMount Vault';
+    createdChannelId = null;
+    phase = 'channel';
+    await refreshChannels(key, myAttempt);
   }
 
   async function handleStartQr() {
@@ -380,14 +404,21 @@
     }
   }
 
-  function handleOtpBack() {
+  function handleBackToCredentials() {
     attemptId += 1;
     clearTimers();
     void cancelAndClearSession();
+    qrState = null;
+    qrExpired = false;
     otpCode = '';
     password = '';
+    passwordHint = null;
+    authorizedName = null;
+    channels = [];
+    channelSearch = '';
     errorMsg = null;
     loading = false;
+    loadingChannels = false;
     phase = 'credentials';
   }
 
@@ -597,7 +628,7 @@
         <button
           type="button"
           class="tm-btn tm-btn-ghost"
-          onclick={handleOtpBack}
+          onclick={handleBackToCredentials}
         >
           {t.common.back}
         </button>
@@ -628,15 +659,24 @@
           }}
         />
       </label>
-      <button
-        type="button"
-        class="tm-btn tm-btn-primary"
-        disabled={loading || !password}
-        onclick={handleVerifyPassword}
-      >
-        <Icon name="lock" size={14} />
-        <span>{t.auth.verifyPassword}</span>
-      </button>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="tm-btn tm-btn-primary"
+          disabled={loading || !password}
+          onclick={handleVerifyPassword}
+        >
+          <Icon name="lock" size={14} />
+          <span>{t.auth.verifyPassword}</span>
+        </button>
+        <button
+          type="button"
+          class="tm-btn tm-btn-ghost"
+          onclick={handleBackToCredentials}
+        >
+          {t.common.back}
+        </button>
+      </div>
     </div>
   {:else if phase === 'channel'}
     <div class="space-y-3">
@@ -645,14 +685,24 @@
           <div class="text-sm font-semibold">{t.auth.channelTitle}</div>
           <p class="text-xs" style="color: var(--tm-text-muted);">{t.auth.channelDesc}</p>
         </div>
-        {#if authorizedName}
-          <span
-            class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+        <div class="flex items-center gap-2 flex-wrap">
+          {#if authorizedName}
+            <span
+              class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+            >
+              <Icon name="check" size={12} />
+              <span>{fmt(t.auth.authorizedAs, { name: authorizedName })}</span>
+            </span>
+          {/if}
+          <button
+            type="button"
+            class="tm-btn tm-btn-ghost !py-1 !px-2.5 text-xs"
+            disabled={loading}
+            onclick={handleBackToCredentials}
           >
-            <Icon name="check" size={12} />
-            <span>{fmt(t.auth.authorizedAs, { name: authorizedName })}</span>
-          </span>
-        {/if}
+            {t.auth.switchAccount}
+          </button>
+        </div>
       </div>
 
       <div class="flex gap-2">
@@ -673,24 +723,77 @@
         </button>
       </div>
 
-      <div class="rounded-xl border overflow-hidden divide-y" style="background-color: var(--tm-bg-elevated);">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="relative flex-1 min-w-[200px]">
+          <Icon
+            name="search"
+            size={14}
+            class="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none opacity-60"
+          />
+          <input
+            class="tm-input !pl-8 !pr-8 text-xs"
+            type="text"
+            placeholder={t.auth.searchChannelsPlaceholder}
+            bind:value={channelSearch}
+          />
+          {#if channelSearch}
+            <button
+              type="button"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer opacity-60 hover:opacity-100"
+              aria-label={t.common.close}
+              onclick={() => (channelSearch = '')}
+            >
+              <Icon name="close" size={13} />
+            </button>
+          {/if}
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="text-xs tabular-nums" style="color: var(--tm-text-muted);">
+            {fmt(t.auth.channelCount, {
+              shown: filteredChannels.length,
+              total: channels.length,
+            })}
+          </span>
+          <button
+            type="button"
+            class="tm-btn tm-btn-secondary !py-1.5 !px-2.5 text-xs"
+            disabled={loadingChannels || loading}
+            onclick={() => void refreshChannels()}
+          >
+            <Icon name="refresh" size={13} class={loadingChannels ? 'animate-spin' : ''} />
+            <span>{t.common.refresh}</span>
+          </button>
+        </div>
+      </div>
+
+      <div
+        class="rounded-xl border max-h-72 overflow-y-auto divide-y"
+        style="background-color: var(--tm-bg-elevated);"
+      >
         {#if loadingChannels}
-          <div class="p-4 text-xs text-center" style="color: var(--tm-text-muted);">
-            {t.auth.loadingChannels}
+          <div class="p-4 text-xs text-center flex items-center justify-center gap-2" style="color: var(--tm-text-muted);">
+            <Icon name="refresh" size={13} class="animate-spin" />
+            <span>{t.auth.loadingChannels}</span>
           </div>
         {:else if channels.length === 0}
           <div class="p-4 text-xs text-center" style="color: var(--tm-text-muted);">
             {t.auth.noChannels}
           </div>
+        {:else if filteredChannels.length === 0}
+          <div class="p-4 text-xs text-center" style="color: var(--tm-text-muted);">
+            {t.auth.noMatchingChannels}
+          </div>
         {:else}
-          {#each channels as ch (ch.channelId)}
+          {#each filteredChannels as ch (ch.channelId)}
             <div
               class="flex items-center justify-between gap-3 px-3.5 py-2.5 {createdChannelId === ch.channelId
                 ? 'bg-sky-500/10 ring-1 ring-inset ring-sky-500/40'
-                : ''}"
+                : !ch.canPost
+                  ? 'opacity-65'
+                  : ''}"
             >
               <div class="min-w-0">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1.5 flex-wrap">
                   <span class="text-sm font-medium truncate">{ch.title}</span>
                   {#if ch.isPrivate}
                     <span
@@ -698,6 +801,21 @@
                       style="background-color: var(--tm-bg-subtle); color: var(--tm-text-secondary);"
                     >
                       {t.auth.privateBadge}
+                    </span>
+                  {/if}
+                  {#if ch.isMegagroup}
+                    <span
+                      class="rounded px-1.5 py-0.5 text-[11px] font-medium"
+                      style="background-color: var(--tm-bg-subtle); color: var(--tm-text-secondary);"
+                    >
+                      {t.auth.groupBadge}
+                    </span>
+                  {/if}
+                  {#if !ch.canPost}
+                    <span
+                      class="rounded px-1.5 py-0.5 text-[11px] font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/25"
+                    >
+                      {t.auth.readOnlyBadge}
                     </span>
                   {/if}
                   {#if ch.hasSnapshot}
@@ -714,8 +832,9 @@
               </div>
               <button
                 type="button"
-                class="tm-btn tm-btn-secondary !py-1.5 !px-3"
-                disabled={loading}
+                class="tm-btn tm-btn-secondary !py-1.5 !px-3 shrink-0"
+                disabled={loading || !ch.canPost}
+                title={!ch.canPost ? t.auth.readOnlyBadge : undefined}
                 onclick={() => handlePickChannel(ch)}
               >
                 {t.auth.selectChannelBtn}

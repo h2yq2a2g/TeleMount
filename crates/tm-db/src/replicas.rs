@@ -1,13 +1,15 @@
 //! Multi-account mirror replica CRUD, missing-replica discovery, and atomic primary promotion.
 
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tm_core::{AccountId, Blob, BlobId, BlobReplica, Result, TmError};
 
 use crate::Database;
 use crate::blobs::{BLOB_COLS, row_to_blob};
 use crate::catalog::parse_id;
 use crate::schema::map_sql_err;
-use crate::types::{AccountReplicaCounts, PromotionReport};
+use crate::types::{AccountReplicaCounts, BlobReplicaWithChannel, PromotionReport};
+
+pub(crate) const KEY_SNAPSHOT_PRIMARY_CHANNEL_ID: &str = "snapshot.primary_channel_id";
 
 pub(crate) fn row_to_replica(row: &Row<'_>) -> rusqlite::Result<BlobReplica> {
     let acc_s: String = row.get(0)?;
@@ -29,20 +31,347 @@ pub(crate) fn row_to_replica(row: &Row<'_>) -> rusqlite::Result<BlobReplica> {
     })
 }
 
-impl Database {
-    /// Inserts or updates a mirror replica pointer for `(account_id, blob_id)`.
-    pub fn upsert_blob_replica(&self, replica: &BlobReplica) -> Result<()> {
-        let conn = self.lock()?;
+pub(crate) fn row_to_replica_with_channel(row: &Row<'_>) -> rusqlite::Result<BlobReplicaWithChannel> {
+    let replica = row_to_replica(row)?;
+    let channel_id: i64 = row.get(7)?;
+    Ok(BlobReplicaWithChannel {
+        replica,
+        channel_id,
+    })
+}
+
+fn resolve_replica_channel_id_conn(
+    conn: &Connection,
+    account_id: AccountId,
+    explicit_channel_id: i64,
+) -> Result<i64> {
+    if explicit_channel_id != 0 {
+        return Ok(explicit_channel_id);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT channel_id FROM accounts WHERE account_id = ?1",
+            [account_id.to_hyphenated()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .unwrap_or(0))
+}
+
+fn synthetic_account_id_for_channel(channel_id: i64) -> AccountId {
+    let bits = channel_id as u64;
+    let hi = (bits >> 32) as u32;
+    let lo = (bits & 0xFFFF_FFFF) as u32;
+    let mid = ((hi ^ lo) & 0xFFFF) as u16;
+    let s = format!("{hi:08x}-{mid:04x}-4c4a-8000-0000{lo:08x}");
+    s.parse::<AccountId>().unwrap_or_else(|_| AccountId::nil())
+}
+
+pub(crate) fn remap_replicas_for_channel_conn(
+    conn: &Connection,
+    channel_id: i64,
+    account_id: AccountId,
+) -> Result<u64> {
+    if channel_id == 0 {
+        return Ok(0);
+    }
+    let target_aid = account_id.to_hyphenated();
+    let rows: Vec<BlobReplicaWithChannel> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash,
+                        tg_dc_id, tg_file_ref, channel_id
+                 FROM blob_replicas
+                 WHERE channel_id = ?1 AND account_id != ?2",
+            )
+            .map_err(map_sql_err)?;
+        let iter = stmt
+            .query_map(params![channel_id, &target_aid], row_to_replica_with_channel)
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in iter {
+            out.push(row.map_err(map_sql_err)?);
+        }
+        out
+    };
+
+    let mut remapped = 0u64;
+    for item in rows {
+        let old_aid = item.replica.account_id.to_hyphenated();
+        let bid = item.replica.blob_id.to_hyphenated();
         conn.execute(
             "INSERT INTO blob_replicas
-             (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(account_id, blob_id) DO UPDATE SET
                replica_msg_id = excluded.replica_msg_id,
                tg_file_id = excluded.tg_file_id,
                tg_access_hash = excluded.tg_access_hash,
                tg_dc_id = excluded.tg_dc_id,
-               tg_file_ref = excluded.tg_file_ref",
+               tg_file_ref = excluded.tg_file_ref,
+               channel_id = excluded.channel_id",
+            params![
+                &target_aid,
+                &bid,
+                item.replica.replica_msg_id,
+                item.replica.tg_file_id,
+                item.replica.tg_access_hash,
+                item.replica.tg_dc_id,
+                item.replica.tg_file_ref.as_slice(),
+                channel_id,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        conn.execute(
+            "DELETE FROM blob_replicas WHERE account_id = ?1 AND blob_id = ?2",
+            params![&old_aid, &bid],
+        )
+        .map_err(map_sql_err)?;
+        remapped += 1;
+    }
+    Ok(remapped)
+}
+
+pub(crate) fn promote_channel_replicas_as_primary_conn(
+    conn: &Connection,
+    channel_id: i64,
+    old_primary_channel_id: i64,
+) -> Result<u64> {
+    if channel_id == 0 {
+        return Ok(0);
+    }
+
+    let target_replicas: Vec<BlobReplicaWithChannel> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash,
+                        tg_dc_id, tg_file_ref, channel_id
+                 FROM blob_replicas
+                 WHERE channel_id = ?1 AND replica_msg_id > 0",
+            )
+            .map_err(map_sql_err)?;
+        let iter = stmt
+            .query_map([channel_id], row_to_replica_with_channel)
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in iter {
+            out.push(row.map_err(map_sql_err)?);
+        }
+        out
+    };
+    if target_replicas.is_empty() {
+        return Ok(0);
+    }
+
+    // Determine the account_id + channel_id used to preserve old primary coordinates.
+    let effective_old_ch = if old_primary_channel_id != 0 && old_primary_channel_id != channel_id {
+        old_primary_channel_id
+    } else {
+        conn.query_row(
+            "SELECT channel_id FROM accounts WHERE role = 'primary' AND channel_id != 0 AND channel_id != ?1 LIMIT 1",
+            [channel_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .unwrap_or(0)
+    };
+    let demoted_holder: Option<(AccountId, i64)> = if effective_old_ch != 0 {
+        let local_aid: Option<AccountId> = conn
+            .query_row(
+                "SELECT account_id FROM accounts WHERE channel_id = ?1 LIMIT 1",
+                [effective_old_ch],
+                |r| {
+                    let s: String = r.get(0)?;
+                    parse_id(&s, "account_id")
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Some((
+            local_aid.unwrap_or_else(|| synthetic_account_id_for_channel(effective_old_ch)),
+            effective_old_ch,
+        ))
+    } else {
+        None
+    };
+
+    let mut promoted_blob_ids = std::collections::HashSet::with_capacity(target_replicas.len());
+    let mut swapped = 0u64;
+
+    for item in &target_replicas {
+        let rep = &item.replica;
+        if !promoted_blob_ids.insert(rep.blob_id) {
+            continue;
+        }
+        let bid = rep.blob_id.to_hyphenated();
+        let old_blob: Option<(i64, i64, i64, i32, Vec<u8>)> = conn
+            .query_row(
+                "SELECT tg_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref
+                 FROM blobs WHERE blob_id = ?1",
+                [&bid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((old_msg_id, old_file_id, old_access_hash, old_dc_id, old_file_ref)) = old_blob
+        else {
+            continue;
+        };
+
+        conn.execute(
+            "UPDATE blobs
+             SET tg_msg_id = ?2, tg_file_id = ?3, tg_access_hash = ?4, tg_dc_id = ?5, tg_file_ref = ?6
+             WHERE blob_id = ?1",
+            params![
+                &bid,
+                rep.replica_msg_id,
+                rep.tg_file_id,
+                rep.tg_access_hash,
+                rep.tg_dc_id,
+                rep.tg_file_ref.as_slice(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        if old_msg_id > 0
+            && let Some((old_aid, old_ch)) = demoted_holder
+        {
+            conn.execute(
+                "INSERT INTO blob_replicas
+                 (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(account_id, blob_id) DO UPDATE SET
+                   replica_msg_id = excluded.replica_msg_id,
+                   tg_file_id = excluded.tg_file_id,
+                   tg_access_hash = excluded.tg_access_hash,
+                   tg_dc_id = excluded.tg_dc_id,
+                   tg_file_ref = excluded.tg_file_ref,
+                   channel_id = excluded.channel_id",
+                params![
+                    old_aid.to_hyphenated(),
+                    &bid,
+                    old_msg_id,
+                    old_file_id,
+                    old_access_hash,
+                    old_dc_id,
+                    old_file_ref.as_slice(),
+                    old_ch,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        conn.execute(
+            "DELETE FROM blob_replicas WHERE channel_id = ?1 AND blob_id = ?2",
+            params![channel_id, &bid],
+        )
+        .map_err(map_sql_err)?;
+
+        swapped += 1;
+    }
+
+    // Any remaining live blobs lacking a replica on `channel_id` still point at the old primary
+    // channel — move their coordinates into `blob_replicas` and clear `blobs.tg_msg_id` so the
+    // new primary never fetches or deletes the wrong channel's message IDs.
+    let unmirrored: Vec<(BlobId, i64, i64, i64, i32, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT blob_id, tg_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref
+                 FROM blobs WHERE tg_msg_id > 0",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let s: String = r.get(0)?;
+                Ok((
+                    parse_id::<BlobId>(&s, "blob_id")?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let entry = row.map_err(map_sql_err)?;
+            if !promoted_blob_ids.contains(&entry.0) {
+                out.push(entry);
+            }
+        }
+        out
+    };
+
+    for (blob_id, old_msg_id, old_file_id, old_access_hash, old_dc_id, old_file_ref) in unmirrored
+    {
+        let bid = blob_id.to_hyphenated();
+        if let Some((old_aid, old_ch)) = demoted_holder {
+            conn.execute(
+                "INSERT INTO blob_replicas
+                 (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(account_id, blob_id) DO UPDATE SET
+                   replica_msg_id = excluded.replica_msg_id,
+                   tg_file_id = excluded.tg_file_id,
+                   tg_access_hash = excluded.tg_access_hash,
+                   tg_dc_id = excluded.tg_dc_id,
+                   tg_file_ref = excluded.tg_file_ref,
+                   channel_id = excluded.channel_id",
+                params![
+                    old_aid.to_hyphenated(),
+                    &bid,
+                    old_msg_id,
+                    old_file_id,
+                    old_access_hash,
+                    old_dc_id,
+                    old_file_ref.as_slice(),
+                    old_ch,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        conn.execute(
+            "UPDATE blobs SET tg_msg_id = 0, tg_file_id = 0, tg_access_hash = 0, tg_dc_id = 0, tg_file_ref = X''
+             WHERE blob_id = ?1",
+            [&bid],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    Ok(swapped)
+}
+
+impl Database {
+    /// Inserts or updates a mirror replica pointer for `(account_id, blob_id)`, automatically
+    /// populating `channel_id` from the matching local `accounts` row when available.
+    pub fn upsert_blob_replica(&self, replica: &BlobReplica) -> Result<()> {
+        self.upsert_blob_replica_with_channel(replica, 0)
+    }
+
+    /// Inserts or updates a mirror replica pointer for `(account_id, blob_id)` along with
+    /// Telegram's stable `channel_id` hosting the replica (falling back to `accounts.channel_id`
+    /// when `channel_id == 0`).
+    pub fn upsert_blob_replica_with_channel(
+        &self,
+        replica: &BlobReplica,
+        channel_id: i64,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let effective_ch = resolve_replica_channel_id_conn(&conn, replica.account_id, channel_id)?;
+        conn.execute(
+            "INSERT INTO blob_replicas
+             (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(account_id, blob_id) DO UPDATE SET
+               replica_msg_id = excluded.replica_msg_id,
+               tg_file_id = excluded.tg_file_id,
+               tg_access_hash = excluded.tg_access_hash,
+               tg_dc_id = excluded.tg_dc_id,
+               tg_file_ref = excluded.tg_file_ref,
+               channel_id = CASE WHEN excluded.channel_id != 0 THEN excluded.channel_id ELSE blob_replicas.channel_id END",
             params![
                 replica.account_id.to_hyphenated(),
                 replica.blob_id.to_hyphenated(),
@@ -51,6 +380,7 @@ impl Database {
                 replica.tg_access_hash,
                 replica.tg_dc_id,
                 replica.tg_file_ref.as_slice(),
+                effective_ch,
             ],
         )
         .map_err(map_sql_err)?;
@@ -91,6 +421,67 @@ impl Database {
             out.push(row.map_err(map_sql_err)?);
         }
         Ok(out)
+    }
+
+    /// Lists all mirror replicas available for `blob_id` along with each replica's `channel_id`.
+    pub fn list_blob_replicas_with_channel(
+        &self,
+        blob_id: BlobId,
+    ) -> Result<Vec<BlobReplicaWithChannel>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash,
+                        tg_dc_id, tg_file_ref, channel_id
+                 FROM blob_replicas WHERE blob_id = ?1",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([blob_id.to_hyphenated()], row_to_replica_with_channel)
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sql_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Rebinds every `blob_replicas` row tagged with `channel_id` to the local `account_id`
+    /// (used after `.tm2db` restore or linking a Backup account on a fresh PC).
+    pub fn remap_replicas_for_channel(
+        &self,
+        channel_id: i64,
+        account_id: AccountId,
+    ) -> Result<u64> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let remapped = remap_replicas_for_channel_conn(&tx, channel_id, account_id)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(remapped)
+    }
+
+    /// Atomically promotes all `blob_replicas` rows belonging to `channel_id` into primary `blobs`
+    /// coordinates (preserving old primary coords as replicas and clearing unmirrored `blobs.tg_msg_id`).
+    pub fn promote_channel_replicas_as_primary(&self, channel_id: i64) -> Result<u64> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let saved_old_ch: i64 = tx
+            .query_row(
+                "SELECT value FROM local_config WHERE key = ?1",
+                [KEY_SNAPSHOT_PRIMARY_CHANNEL_ID],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let swapped = promote_channel_replicas_as_primary_conn(&tx, channel_id, saved_old_ch)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(swapped)
     }
 
     /// Deletes a replica row for `(account_id, blob_id)`.
@@ -270,17 +661,20 @@ impl Database {
             out
         };
 
-        let old_primary: Option<AccountId> = tx
+        let old_primary_info: Option<(AccountId, i64)> = tx
             .query_row(
-                "SELECT account_id FROM accounts WHERE role = 'primary' LIMIT 1",
+                "SELECT account_id, channel_id FROM accounts WHERE role = 'primary' LIMIT 1",
                 [],
                 |r| {
                     let s: String = r.get(0)?;
-                    parse_id(&s, "account_id")
+                    let ch: i64 = r.get(1)?;
+                    Ok((parse_id(&s, "account_id")?, ch))
                 },
             )
             .optional()
             .map_err(map_sql_err)?;
+        let old_primary = old_primary_info.map(|(id, _)| id);
+        let old_primary_ch = old_primary_info.map(|(_, ch)| ch).unwrap_or(0);
 
         if !unmirrored_blobs.is_empty() && (!allow_partial || old_primary.is_none()) {
             return Err(TmError::Conflict(format!(
@@ -341,14 +735,15 @@ impl Database {
             {
                 tx.execute(
                     "INSERT INTO blob_replicas
-                     (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(account_id, blob_id) DO UPDATE SET
                        replica_msg_id = excluded.replica_msg_id,
                        tg_file_id = excluded.tg_file_id,
                        tg_access_hash = excluded.tg_access_hash,
                        tg_dc_id = excluded.tg_dc_id,
-                       tg_file_ref = excluded.tg_file_ref",
+                       tg_file_ref = excluded.tg_file_ref,
+                       channel_id = CASE WHEN excluded.channel_id != 0 THEN excluded.channel_id ELSE blob_replicas.channel_id END",
                     params![
                         old_id.to_hyphenated(),
                         &bid,
@@ -357,6 +752,7 @@ impl Database {
                         old_access_hash,
                         old_dc_id,
                         old_file_ref.as_slice(),
+                        old_primary_ch,
                     ],
                 )
                 .map_err(map_sql_err)?;
@@ -380,14 +776,15 @@ impl Database {
             {
                 tx.execute(
                     "INSERT INTO blob_replicas
-                     (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     (account_id, blob_id, replica_msg_id, tg_file_id, tg_access_hash, tg_dc_id, tg_file_ref, channel_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(account_id, blob_id) DO UPDATE SET
                        replica_msg_id = excluded.replica_msg_id,
                        tg_file_id = excluded.tg_file_id,
                        tg_access_hash = excluded.tg_access_hash,
                        tg_dc_id = excluded.tg_dc_id,
-                       tg_file_ref = excluded.tg_file_ref",
+                       tg_file_ref = excluded.tg_file_ref,
+                       channel_id = CASE WHEN excluded.channel_id != 0 THEN excluded.channel_id ELSE blob_replicas.channel_id END",
                     params![
                         old_id.to_hyphenated(),
                         bid,
@@ -396,6 +793,7 @@ impl Database {
                         old_access_hash,
                         old_dc_id,
                         old_file_ref.as_slice(),
+                        old_primary_ch,
                     ],
                 )
                 .map_err(map_sql_err)?;

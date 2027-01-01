@@ -129,8 +129,14 @@ impl SyncCoordinator {
                         match self.db.get_blob(b.blob_id)? {
                             Some(current) => {
                                 if !current.is_uploaded() {
-                                    // Wait for PackManager to commit this pack before emitting to peers.
-                                    break 'outer;
+                                    if self.db.get_pending_pack(b.blob_id)?.is_some() {
+                                        // Wait for PackManager to commit this staged pack before emitting to peers.
+                                        break 'outer;
+                                    }
+                                    // Unuploaded blob has no `pending_packs` row (e.g. lost staging file
+                                    // or unlocated blob after partial promotion): do not head-of-line wedge.
+                                    missing_any = true;
+                                    break;
                                 }
                                 refreshed_blobs.push(current);
                             }
@@ -160,7 +166,11 @@ impl SyncCoordinator {
                             match self.db.get_blob(ext.blob_id)? {
                                 Some(b) => {
                                     if !b.is_uploaded() {
-                                        break 'outer;
+                                        if self.db.get_pending_pack(ext.blob_id)?.is_some() {
+                                            break 'outer;
+                                        }
+                                        obsolete = true;
+                                        break;
                                     }
                                     if !resolved_blobs.iter().any(|x: &Blob| x.blob_id == b.blob_id) {
                                         resolved_blobs.push(b);
@@ -271,13 +281,10 @@ impl SyncCoordinator {
             new_watermark_msg_id: watermark,
             ..Default::default()
         };
-        let mut hit_deferred = false;
 
         for doc in docs {
             if doc.msg_id <= watermark || self.db.is_sync_applied(doc.msg_id)? {
-                if !hit_deferred {
-                    report.new_watermark_msg_id = report.new_watermark_msg_id.max(doc.msg_id);
-                }
+                report.new_watermark_msg_id = report.new_watermark_msg_id.max(doc.msg_id);
                 continue;
             }
             let bytes = transport.download_full(primary_ch, &doc.locator()).await?;
@@ -302,6 +309,7 @@ impl SyncCoordinator {
                                 device = %env.device_name,
                                 "deferring remote OpLog envelope due to missing parent node"
                             );
+                            break;
                         }
                         Err(err) => {
                             warn!(
@@ -313,12 +321,15 @@ impl SyncCoordinator {
                         }
                     }
                 }
-                report.files_applied += 1;
+                if !envelope_deferred {
+                    report.files_applied += 1;
+                }
             }
 
             if envelope_deferred {
-                hit_deferred = true;
-                continue;
+                // Stop immediately so later dependent envelopes are never applied or recorded
+                // in `sync_applied` out of causal order before the missing parent arrives.
+                break;
             }
 
             let now_ms = unix_now_ms();
@@ -329,9 +340,7 @@ impl SyncCoordinator {
                 env.ops.len() as u32,
                 now_ms,
             )?;
-            if !hit_deferred {
-                report.new_watermark_msg_id = report.new_watermark_msg_id.max(doc.msg_id);
-            }
+            report.new_watermark_msg_id = report.new_watermark_msg_id.max(doc.msg_id);
         }
 
         if report.new_watermark_msg_id > watermark {
@@ -401,6 +410,9 @@ impl SyncCoordinator {
         remote_device_name: &str,
         local_device_name: &str,
     ) -> Result<ApplyOpOutcome> {
+        if let Some(remote_lc) = sync_op_lamport_clock(op) {
+            self.db.observe_lamport_clock(remote_lc)?;
+        }
         let date_ymd = format_ymd_utc(unix_now_ms());
         match op {
             SyncOp::CreateDir { node } => {
@@ -501,17 +513,27 @@ impl SyncCoordinator {
                 lamport_clock,
                 ..
             } => {
+                // Modify/Restore wins over SoftDelete at equal lamport clock so concurrent
+                // edit vs soft-delete converges deterministically across both devices.
                 if let Some(existing) = self.db.get_node(*node_id)?
-                    && *lamport_clock >= existing.lamport_clock
+                    && *lamport_clock > existing.lamport_clock
                 {
-                    let rel_path = self.capture_rel_path(*node_id);
+                    let was_active = existing.deleted_at.is_none()
+                        && self.db.is_node_active(*node_id).unwrap_or(false);
+                    let rel_path = if was_active {
+                        self.capture_rel_path(*node_id)
+                    } else {
+                        String::new()
+                    };
                     self.db
                         .soft_delete_node(*node_id, *deleted_at, *lamport_clock)?;
-                    self.emit(RemoteChangeEvent::SoftDeleted {
-                        node_id: *node_id,
-                        rel_path,
-                        is_dir: existing.is_dir,
-                    });
+                    if was_active && !rel_path.is_empty() {
+                        self.emit(RemoteChangeEvent::SoftDeleted {
+                            node_id: *node_id,
+                            rel_path,
+                            is_dir: existing.is_dir,
+                        });
+                    }
                 }
                 Ok(ApplyOpOutcome::Applied { conflicted: false })
             }
@@ -549,6 +571,33 @@ impl SyncCoordinator {
                                 *lamport_clock,
                             )?
                         }
+                        Err(TmError::NotFound(_)) | Err(TmError::InvalidInput(_)) => {
+                            match self.db.restore_node(
+                                *node_id,
+                                Some(tm_db::ROOT_NODE_ID),
+                                Some(name.as_str()),
+                                *updated_at,
+                                *lamport_clock,
+                            ) {
+                                Ok(n) => n,
+                                Err(TmError::Conflict(_)) | Err(TmError::AlreadyExists(_)) => {
+                                    let unique_name = self.pick_unique_conflict_name(
+                                        tm_db::ROOT_NODE_ID,
+                                        name,
+                                        remote_device_name,
+                                        &date_ymd,
+                                    )?;
+                                    self.db.restore_node(
+                                        *node_id,
+                                        Some(tm_db::ROOT_NODE_ID),
+                                        Some(unique_name.as_str()),
+                                        *updated_at,
+                                        *lamport_clock,
+                                    )?
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
                         Err(err) => return Err(err),
                     };
                     let rel_path = self.capture_rel_path(restored.node_id);
@@ -566,20 +615,41 @@ impl SyncCoordinator {
                 if let Some(existing) = self.db.get_node(*node_id)?
                     && *lamport_clock >= existing.lamport_clock
                 {
-                    let rel_path = self.capture_rel_path(*node_id);
+                    // Never emit HardDeleted when the node was already trashed (its placeholder
+                    // was removed on SoftDelete; unlinking by orig_parent_id would wipe active
+                    // same-named files or folders!).
+                    let was_active = existing.deleted_at.is_none()
+                        && self.db.is_node_active(*node_id).unwrap_or(false);
+                    let rel_path = if was_active {
+                        self.capture_rel_path(*node_id)
+                    } else {
+                        String::new()
+                    };
                     let deleted_ids = self.db.hard_delete_node_returning_ids(*node_id)?;
                     let _ = self.db.delete_local_node_states_for_ids(&deleted_ids);
                     let _ = self.db.purge_orphan_blobs_and_enqueue_deletes(unix_now_ms())?;
-                    self.emit(RemoteChangeEvent::HardDeleted {
-                        node_id: *node_id,
-                        rel_path,
-                        is_dir: existing.is_dir,
-                    });
+                    if was_active && !rel_path.is_empty() {
+                        self.emit(RemoteChangeEvent::HardDeleted {
+                            node_id: *node_id,
+                            rel_path,
+                            is_dir: existing.is_dir,
+                        });
+                    }
                 }
                 Ok(ApplyOpOutcome::Applied { conflicted: false })
             }
             SyncOp::PruneVersion { version_id, .. } => {
-                let _ = self.db.delete_version_if_not_current(*version_id)?;
+                let candidate_blobs: Vec<tm_core::BlobId> = self
+                    .db
+                    .get_version_extents(*version_id)?
+                    .into_iter()
+                    .map(|e| e.blob_id)
+                    .collect();
+                if self.db.delete_version_if_not_current(*version_id)? {
+                    for bid in candidate_blobs {
+                        let _ = self.db.delete_blob_if_unreferenced_local(bid)?;
+                    }
+                }
                 Ok(ApplyOpOutcome::Applied { conflicted: false })
             }
             SyncOp::RelocatePackExtents {
@@ -598,6 +668,7 @@ impl SyncCoordinator {
                 let _ = self
                     .db
                     .relocate_pack_extents(*old_blob_id, new_blob, &moves)?;
+                let _ = self.db.delete_blob_if_unreferenced_local(*old_blob_id)?;
                 Ok(ApplyOpOutcome::Applied { conflicted: false })
             }
         }
@@ -655,20 +726,60 @@ impl SyncCoordinator {
             }
         };
 
+        // Determine effective node metadata respecting concurrent Edit vs SoftDelete convergence:
+        // SoftDelete wins only if strictly greater Lamport clock; Edit wins at equal or greater clock.
+        let keep_trashed =
+            local_node.deleted_at.is_some() && node.lamport_clock < local_node.lamport_clock;
+        let effective_node = if keep_trashed {
+            let mut preserved = node.clone();
+            preserved.parent_id = local_node.parent_id;
+            preserved.deleted_at = local_node.deleted_at;
+            preserved.orig_parent_id = local_node.orig_parent_id;
+            preserved.lamport_clock = local_node.lamport_clock;
+            preserved
+        } else {
+            node.clone()
+        };
+
         let local_vid = local_node.current_version_id;
         // Fast-forward when no divergence from base version or duplicate replay.
         if local_vid.is_none()
             || local_vid == base_version_id
             || local_vid == Some(version.version_id)
         {
-            self.db
-                .apply_remote_file_version(node, version, blobs, extents, true)?;
-            let rel_path = self.capture_rel_path(node.node_id);
-            self.emit(RemoteChangeEvent::FileUpdated {
-                node: node.clone(),
-                version: version.clone(),
-                rel_path,
-            });
+            let applied_node = match self.db.apply_remote_file_version(
+                &effective_node,
+                version,
+                blobs,
+                extents,
+                true,
+            ) {
+                Ok(()) => effective_node,
+                Err(TmError::NotFound(_)) => return Ok(ApplyOpOutcome::DeferredParentMissing),
+                Err(TmError::Conflict(_)) | Err(TmError::AlreadyExists(_)) => {
+                    let parent_id = effective_node.parent_id.unwrap_or(tm_db::ROOT_NODE_ID);
+                    let unique_name = self.pick_unique_conflict_name(
+                        parent_id,
+                        &effective_node.name,
+                        remote_device_name,
+                        &date_ymd,
+                    )?;
+                    let mut renamed = effective_node;
+                    renamed.name = unique_name;
+                    self.db
+                        .apply_remote_file_version(&renamed, version, blobs, extents, true)?;
+                    renamed
+                }
+                Err(err) => return Err(err),
+            };
+            if applied_node.deleted_at.is_none() {
+                let rel_path = self.capture_rel_path(applied_node.node_id);
+                self.emit(RemoteChangeEvent::FileUpdated {
+                    node: applied_node,
+                    version: version.clone(),
+                    rel_path,
+                });
+            }
             return Ok(ApplyOpOutcome::Applied { conflicted: false });
         }
 
@@ -677,15 +788,21 @@ impl SyncCoordinator {
         };
         let Some(local_ver) = self.db.get_version(local_vid)? else {
             self.db
-                .apply_remote_file_version(node, version, blobs, extents, true)?;
+                .apply_remote_file_version(&effective_node, version, blobs, extents, true)?;
             return Ok(ApplyOpOutcome::Applied { conflicted: false });
         };
 
-        // Identical content hash is not a real conflict.
+        // Identical content hash is not a real conflict (also makes deterministic conflict-copy
+        // OpLogs broadcast by both sides completely idempotent).
         if local_ver.content_hash == version.content_hash {
-            if version.mtime >= local_ver.mtime {
-                self.db
-                    .apply_remote_file_version(node, version, blobs, extents, true)?;
+            if (version.mtime, version.version_id) > (local_ver.mtime, local_ver.version_id) {
+                let _ = self.db.apply_remote_file_version(
+                    &effective_node,
+                    version,
+                    blobs,
+                    extents,
+                    true,
+                );
             }
             return Ok(ApplyOpOutcome::Applied { conflicted: false });
         }
@@ -696,8 +813,17 @@ impl SyncCoordinator {
         let now_ms = unix_now_ms();
         let parent_id = local_node.parent_id.unwrap_or(tm_db::ROOT_NODE_ID);
         let lamport = self.db.next_lamport_clock()?;
+        let losing_version_id = if remote_wins {
+            local_ver.version_id
+        } else {
+            version.version_id
+        };
+        // Deterministic conflict-copy NodeId shared by both sides so concurrent conflict resolution
+        // on 2 devices converges to a single copy and never spawns nested double conflict copies.
+        let copy_node_id = deterministic_conflict_copy_node_id(local_node.node_id, losing_version_id);
 
-        let (copy_node, copy_version, copy_blobs) = if remote_wins {
+        let existing_copy = self.db.get_node(copy_node_id)?;
+        let (copy_node, created_copy_info) = if remote_wins {
             // Preserve local version as a conflict copy node AND keep it in node_versions history.
             let local_extents = self.db.get_version_extents(local_ver.version_id)?;
             let mut local_blobs = Vec::new();
@@ -708,77 +834,91 @@ impl SyncCoordinator {
                     local_blobs.push(b);
                 }
             }
-            let copy_name = self.pick_unique_conflict_name(
-                parent_id,
-                &local_node.name,
-                local_device_name,
-                &date_ymd,
-            )?;
-            let (copy, copy_ver) = self.db.upsert_file_version(
-                None,
-                parent_id,
-                &copy_name,
-                local_ver.content_hash,
-                local_ver.plain_size,
-                local_ver.mtime,
-                local_ver.device_id,
-                now_ms,
-                lamport,
-                &local_blobs,
-                &local_extents,
-            )?;
+            let (copy, created) = if let Some(ex) = existing_copy {
+                (ex, None)
+            } else {
+                let copy_name = self.pick_unique_conflict_name(
+                    parent_id,
+                    &local_node.name,
+                    local_device_name,
+                    &date_ymd,
+                )?;
+                let (copy, copy_ver) = self.db.upsert_file_version(
+                    Some(copy_node_id),
+                    parent_id,
+                    &copy_name,
+                    local_ver.content_hash,
+                    local_ver.plain_size,
+                    local_ver.mtime,
+                    local_ver.device_id,
+                    now_ms,
+                    lamport,
+                    &local_blobs,
+                    &local_extents,
+                )?;
+                (copy, Some((copy_ver, local_blobs)))
+            };
             self.db
-                .apply_remote_file_version(node, version, blobs, extents, true)?;
-            let rel_path = self.capture_rel_path(node.node_id);
-            self.emit(RemoteChangeEvent::FileUpdated {
-                node: node.clone(),
-                version: version.clone(),
-                rel_path,
-            });
-            (copy, copy_ver, local_blobs)
+                .apply_remote_file_version(&effective_node, version, blobs, extents, true)?;
+            if effective_node.deleted_at.is_none() {
+                let rel_path = self.capture_rel_path(effective_node.node_id);
+                self.emit(RemoteChangeEvent::FileUpdated {
+                    node: effective_node,
+                    version: version.clone(),
+                    rel_path,
+                });
+            }
+            (copy, created)
         } else {
             // Local wins: keep remote version in node_versions history AND emit conflict copy.
             self.db
-                .apply_remote_file_version(node, version, blobs, extents, false)?;
-            let copy_name = self.pick_unique_conflict_name(
-                parent_id,
-                &local_node.name,
-                remote_device_name,
-                &date_ymd,
-            )?;
-            let (copy, copy_ver) = self.db.upsert_file_version(
-                None,
-                parent_id,
-                &copy_name,
-                version.content_hash,
-                version.plain_size,
-                version.mtime,
-                version.device_id,
-                now_ms,
-                lamport,
-                blobs,
-                extents,
-            )?;
-            (copy, copy_ver, blobs.to_vec())
+                .apply_remote_file_version(&effective_node, version, blobs, extents, false)?;
+            let (copy, created) = if let Some(ex) = existing_copy {
+                (ex, None)
+            } else {
+                let copy_name = self.pick_unique_conflict_name(
+                    parent_id,
+                    &local_node.name,
+                    remote_device_name,
+                    &date_ymd,
+                )?;
+                let (copy, copy_ver) = self.db.upsert_file_version(
+                    Some(copy_node_id),
+                    parent_id,
+                    &copy_name,
+                    version.content_hash,
+                    version.plain_size,
+                    version.mtime,
+                    version.device_id,
+                    now_ms,
+                    lamport,
+                    blobs,
+                    extents,
+                )?;
+                (copy, Some((copy_ver, blobs.to_vec())))
+            };
+            (copy, created)
         };
 
-        let copy_rel_path = self.capture_rel_path(copy_node.node_id);
-        self.emit(RemoteChangeEvent::FileUpdated {
-            node: copy_node.clone(),
-            version: copy_version.clone(),
-            rel_path: copy_rel_path,
-        });
-        let copy_extents = self.db.get_version_extents(copy_version.version_id)?;
-        let _ = self.db.enqueue_sync_op(
-            &SyncOp::UpsertFile {
+        if let Some((copy_version, copy_blobs)) = created_copy_info {
+            let copy_rel_path = self.capture_rel_path(copy_node.node_id);
+            self.emit(RemoteChangeEvent::FileUpdated {
                 node: copy_node.clone(),
-                version: copy_version,
-                extents: copy_extents,
-                blobs: copy_blobs,
-                base_version_id: None,
-            },
-            now_ms,
-        );
+                version: copy_version.clone(),
+                rel_path: copy_rel_path,
+            });
+            let copy_extents = self.db.get_version_extents(copy_version.version_id)?;
+            let _ = self.db.enqueue_sync_op(
+                &SyncOp::UpsertFile {
+                    node: copy_node.clone(),
+                    version: copy_version,
+                    extents: copy_extents,
+                    blobs: copy_blobs,
+                    base_version_id: None,
+                },
+                now_ms,
+            );
+        }
 
         self.db.upsert_sync_conflict(&SyncConflict {
             conflict_id: ConflictId::new(),
@@ -948,7 +1088,11 @@ impl SyncCoordinator {
         let (primary_ch, transport) = self.primary_channel_and_transport()?;
         let meta = transport.refresh_doc_meta(primary_ch, snapshot_msg_id).await?;
         let bytes = transport.download_full(primary_ch, &meta.locator()).await?;
-        let report = self.db.import_catalog_snapshot(&bytes, passphrase)?;
+        let report = self.db.import_catalog_snapshot_for_channel(
+            &bytes,
+            passphrase,
+            Some(primary_ch.channel_id),
+        )?;
         self.db.save_watermark_msg_id(report.watermark_msg_id)?;
         // Clear `sync_applied` above watermark so delta OpLogs replay completely on restore.
         let _ = self.db.delete_sync_applied_above(report.watermark_msg_id)?;
@@ -1025,4 +1169,35 @@ pub fn parse_snapshot_watermark(file_name: &str) -> Option<i64> {
         .strip_suffix(SNAPSHOT_FILE_EXT)?
         .parse::<i64>()
         .ok()
+}
+
+fn sync_op_lamport_clock(op: &SyncOp) -> Option<i64> {
+    match op {
+        SyncOp::CreateDir { node } | SyncOp::UpsertFile { node, .. } => Some(node.lamport_clock),
+        SyncOp::MoveOrRename { lamport_clock, .. }
+        | SyncOp::SoftDelete { lamport_clock, .. }
+        | SyncOp::Restore { lamport_clock, .. }
+        | SyncOp::HardDelete { lamport_clock, .. }
+        | SyncOp::PruneVersion { lamport_clock, .. } => Some(*lamport_clock),
+        SyncOp::RelocatePackExtents { .. } => None,
+    }
+}
+
+/// Derives a deterministic RFC 4122 UUIDv4-shaped `NodeId` from `(node_id, losing_version_id)`
+/// using BLAKE3 so two devices resolving the same conflict independently converge on the same copy.
+pub(crate) fn deterministic_conflict_copy_node_id(
+    node_id: NodeId,
+    losing_version_id: VersionId,
+) -> NodeId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"telemount:conflict-copy:v1:");
+    hasher.update(node_id.as_uuid().as_bytes());
+    hasher.update(b":");
+    hasher.update(losing_version_id.as_uuid().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    NodeId::from_uuid(uuid::Uuid::from_bytes(bytes))
 }

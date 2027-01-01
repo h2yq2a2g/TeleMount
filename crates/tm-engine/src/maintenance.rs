@@ -70,12 +70,30 @@ impl MaintenanceWorker {
     /// blobs on the primary channel (skipping `tm2-op-*`, `tm2-snap-*.tm2db`, and docs younger
     /// than `DEFAULT_ORPHAN_GRACE_SECS`), and flushes deletes.
     pub async fn clean_orphans(&self) -> Result<OrphanReport> {
-        self.clean_orphans_with_grace(DEFAULT_ORPHAN_GRACE_SECS)
+        self.clean_orphans_inner(DEFAULT_ORPHAN_GRACE_SECS, true)
             .await
     }
 
     /// Cleans orphans with an explicit Telegram doc safety grace window in seconds.
     pub async fn clean_orphans_with_grace(&self, grace_secs: u64) -> Result<OrphanReport> {
+        self.clean_orphans_inner(grace_secs, true).await
+    }
+
+    /// Cleans orphans with explicit grace window and toggle for scanning the remote channel.
+    pub async fn clean_orphans_with_options(
+        &self,
+        grace_secs: u64,
+        scan_remote_channel: bool,
+    ) -> Result<OrphanReport> {
+        self.clean_orphans_inner(grace_secs, scan_remote_channel)
+            .await
+    }
+
+    pub(crate) async fn clean_orphans_inner(
+        &self,
+        grace_secs: u64,
+        scan_remote_channel: bool,
+    ) -> Result<OrphanReport> {
         let now_ms = unix_now_ms();
         let now_secs = now_ms / 1_000;
         let purge = self.db.purge_orphan_blobs_and_enqueue_deletes(now_ms)?;
@@ -95,10 +113,13 @@ impl MaintenanceWorker {
             }
         }
 
-        // Scan primary channel for orphaned `.bin` blobs only when no uploads/compactions are active.
+        // Scan primary channel for orphaned `.bin` blobs only when explicitly enabled and
+        // no uploads/compactions are active.
         let mut channel_orphans = 0u64;
         let mut channel_orphan_bytes = 0u64;
-        if self.inflight_uploads.load(Ordering::Acquire) > 0 {
+        if !scan_remote_channel {
+            warn!("skipping remote Telegram orphan scan (scan_remote_channel = false)");
+        } else if self.inflight_uploads.load(Ordering::Acquire) > 0 {
             warn!("skipping remote Telegram orphan scan while uploads or compaction are in flight");
         } else if let Some((primary_id, transport)) = self.tg_pool.primary()
             && let Some(acc) = self.db.get_account(primary_id)?
@@ -124,7 +145,7 @@ impl MaintenanceWorker {
                     }
                     if grace_secs > 0
                         && doc.date > 0
-                        && now_secs.saturating_sub(doc.date) < grace_secs as i64
+                        && (now_secs.saturating_sub(doc.date).max(0) as u64) < grace_secs
                     {
                         continue;
                     }
@@ -303,9 +324,20 @@ impl MaintenanceWorker {
             }
         }
 
+        // Report orphaned `tg_msg_id = 0` blobs lacking both `pending_packs` and `blob_replicas`.
+        let unbacked_staged = self.db.list_unbacked_staged_blobs()?;
+        let checked_unbacked = unbacked_staged.len() as u64;
+        for blob in unbacked_staged {
+            missing_blobs += 1;
+            issues.push(format!(
+                "missing backing for unuploaded blob {} (tg_msg_id=0, no pending pack or replica)",
+                blob.blob_id
+            ));
+        }
+
         let ok = missing_blobs == 0 && corrupt_blobs == 0 && dangling_extents == 0;
         let report = VerifyReport {
-            checked_blobs: uploaded_blobs.len() as u64 + checked_staged,
+            checked_blobs: uploaded_blobs.len() as u64 + checked_staged + checked_unbacked,
             missing_blobs,
             corrupt_blobs,
             missing_replicas,

@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tm_cfapi::{
-    RemoteNodeEntry, SyncRootConfig, SyncRootHandle, register_explorer_sidebar, register_sync_root,
-    unregister_explorer_sidebar, unregister_sync_root, validate_ntfs_path,
+    RemoteNodeEntry, SyncRootConfig, SyncRootHandle, TELEMOUNT_DISPLAY_NAME,
+    TELEMOUNT_SYNC_ROOT_ID, register_explorer_sidebar, register_sync_root,
+    register_sync_root_manager, unregister_explorer_sidebar, unregister_sync_root,
+    unregister_sync_root_manager, validate_ntfs_path,
 };
 use tm_core::{
     AccountId, AccountRecord, AccountRole, BootstrapPointer, ConflictId, Language, LocalConfig,
@@ -17,17 +19,18 @@ use tm_core::{
 };
 use tm_crypto::{MasterKeys, dpapi_protect, dpapi_unprotect};
 use tm_db::{Database, ROOT_NODE_ID};
-use tm_engine::{
-    DbSessionPersistence, RemoteChangeEvent, RemoteChangeHook, StorageEngine,
-};
+use tm_engine::{DbSessionPersistence, RemoteChangeEvent, RemoteChangeHook, StorageEngine};
 use tm_localsync::{LocalSyncConfig, LocalSyncManager};
-use tm_tg::{GrammersConfig, GrammersTransport, TgPool, TgTransport};
+use tm_tg::{ConnectionState, GrammersConfig, GrammersTransport, TgPool, TgTransport};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::adapters::{EngineCfPort, EngineLocalSyncPort};
+use crate::adapters::{
+    CfSlot, EngineCfPort, EngineLocalSyncPort, LocalSyncSlot, ensure_dir_path_with_ops_and_cf,
+    notify_local_sync_paths,
+};
 use crate::bootstrap::{default_bootstrap_path, load_bootstrap, save_bootstrap, unix_now_ms};
 use crate::dto::{AppSettings, TgAuthStep, UpdateInfo};
 
@@ -37,6 +40,7 @@ pub const KV_GLOBAL_IGNORE_JSON: &str = "localsync.global_ignore_json";
 pub const KV_MD_SYNC_ENABLED: &str = "sync.multi_device_enabled";
 pub const KV_MD_SYNC_INTERVAL_SECS: &str = "sync.multi_device_interval_secs";
 pub const DEFAULT_MD_SYNC_INTERVAL_SECS: u64 = 30;
+pub(crate) const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Pending in-flight Telegram login session (QR or Phone + OTP + 2FA).
 pub struct PendingAuthSession {
@@ -50,25 +54,31 @@ pub struct PendingAuthSession {
     pub phone_hint: Option<String>,
     pub step: TgAuthStep,
     pub password_hint: Option<String>,
+    /// Authoritative 64-bit channel metadata captured during `tg_list_channels` /
+    /// `tg_create_private_channel` so `tg_select_channel` never relies on a JS round-trip.
+    pub known_channels: HashMap<i64, tm_tg::ChannelInfo>,
 }
 
 /// Active unlocked vault runtime owning database, storage engine, CfApi handle, and background loops.
 pub struct ActiveRuntime {
     pub db: Arc<Database>,
     pub engine: Arc<StorageEngine>,
-    pub cf_handle: Arc<Mutex<Option<SyncRootHandle>>>,
+    pub cf_handle: CfSlot,
+    pub cf_port: Arc<EngineCfPort>,
     pub local_sync: Arc<LocalSyncManager>,
     pub sync_root: PathBuf,
     pub data_dir: PathBuf,
     pub bg_handle: Mutex<Option<JoinHandle<()>>>,
     pub periodic_handle: Mutex<Option<JoinHandle<()>>>,
     pub lru_handle: Mutex<Option<JoinHandle<()>>>,
+    pub startup_probe_handle: Mutex<Option<JoinHandle<()>>>,
+    pub ls_status_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActiveRuntime {
     pub fn is_sync_root_mounted(&self) -> bool {
         self.cf_handle
-            .lock()
+            .read()
             .map(|g| g.is_some())
             .unwrap_or(false)
     }
@@ -77,6 +87,8 @@ impl ActiveRuntime {
     /// and flushes pending data.
     pub async fn shutdown(&self) {
         let handles: Vec<JoinHandle<()>> = [
+            self.startup_probe_handle.lock().ok().and_then(|mut g| g.take()),
+            self.ls_status_handle.lock().ok().and_then(|mut g| g.take()),
             self.bg_handle.lock().ok().and_then(|mut g| g.take()),
             self.periodic_handle.lock().ok().and_then(|mut g| g.take()),
             self.lru_handle.lock().ok().and_then(|mut g| g.take()),
@@ -91,7 +103,7 @@ impl ActiveRuntime {
             let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
         }
         self.local_sync.stop_watching();
-        if let Ok(mut g) = self.cf_handle.lock()
+        if let Ok(mut g) = self.cf_handle.write()
             && let Some(mut handle) = g.take()
             && let Err(err) = handle.disconnect()
         {
@@ -103,8 +115,8 @@ impl ActiveRuntime {
     /// Reconciles local CfApi placeholders against the full active SQLite catalog (echo-suppressed).
     pub fn reconcile_catalog_placeholders(&self) -> Result<()> {
         let entries = collect_active_remote_entries(&self.db)?;
-        let Ok(guard) = self.cf_handle.lock() else {
-            return Err(TmError::Internal("cf_handle mutex poisoned".into()));
+        let Ok(guard) = self.cf_handle.read() else {
+            return Err(TmError::Internal("cf_handle rwlock poisoned".into()));
         };
         let Some(handle) = guard.as_ref() else {
             return Ok(());
@@ -112,8 +124,9 @@ impl ActiveRuntime {
         handle.reconcile_catalog_placeholders(&entries)
     }
 
-    /// Retries any local files left in `Dirty` or `Error` state (e.g. paused-time writes or
-    /// transient upload failures).
+    /// Retries any local files left in `Dirty` or `Error` state AND runs a bounded CfApi
+    /// `scan_dirty_local_entries()` disk->DB upload pass so files created while paused/offline
+    /// or before restart are reliably uploaded.
     pub async fn retry_dirty_nodes(&self) {
         if self.engine.is_paused() {
             return;
@@ -124,9 +137,10 @@ impl ActiveRuntime {
                 to_retry.extend(rows);
             }
         }
+        let mut seen_rel = HashSet::new();
         for row in to_retry {
             if self.engine.is_paused() {
-                break;
+                return;
             }
             let Ok(Some(node)) = self.db.get_node(row.node_id) else {
                 continue;
@@ -142,24 +156,68 @@ impl ActiveRuntime {
                 continue;
             }
             let abs = self.sync_root.join(rel.replace('/', "\\"));
-            if !abs.is_file() {
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() {
                 continue;
             }
-            let parent_id = node.parent_id.unwrap_or(ROOT_NODE_ID);
-            match self
-                .engine
-                .upload_from_path(parent_id, &node.name, &abs, Some(node.node_id), None)
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_else(unix_now_ms);
+            seen_rel.insert(rel.to_lowercase());
+            if let Err(err) = self
+                .cf_port
+                .upload_local_dirty_path(&rel, meta.len(), mtime, true)
                 .await
             {
-                Ok(outcome) => {
-                    if let Ok(guard) = self.cf_handle.lock()
-                        && let Some(handle) = guard.as_ref()
-                    {
-                        let _ = handle.mark_in_sync(&rel, outcome.node.node_id, false);
-                    }
+                warn!(node_id = %node.node_id, path = %rel, error = %err, "retry of dirty/error node failed");
+            }
+        }
+
+        // Bounded disk->DB scan of Sync Root for any brand-new or unconverted local entries.
+        let cf_slot = Arc::clone(&self.cf_handle);
+        let dirty_entries = tokio::task::spawn_blocking(move || {
+            cf_slot
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|h| h.scan_dirty_local_entries()))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+
+        for entry in dirty_entries {
+            if self.engine.is_paused() {
+                break;
+            }
+            if entry.is_dir {
+                let now_ms = unix_now_ms();
+                if let Err(err) = ensure_dir_path_with_ops_and_cf(
+                    &self.db,
+                    &entry.rel_path,
+                    now_ms,
+                    Some(&self.cf_handle),
+                    true,
+                ) {
+                    warn!(path = %entry.rel_path, error = %err, "dirty scan mkdir failed");
+                } else {
+                    self.local_sync
+                        .notify_remote_paths_changed(std::slice::from_ref(&entry.rel_path));
                 }
-                Err(err) => {
-                    warn!(node_id = %node.node_id, path = %rel, error = %err, "retry of dirty/error node failed");
+            } else {
+                if seen_rel.contains(&entry.rel_path.to_lowercase()) {
+                    continue;
+                }
+                if let Err(err) = self
+                    .cf_port
+                    .upload_local_dirty_path(&entry.rel_path, entry.size, entry.mtime_ms, true)
+                    .await
+                {
+                    warn!(path = %entry.rel_path, error = %err, "dirty scan file upload failed");
                 }
             }
         }
@@ -171,11 +229,15 @@ pub struct AppState {
     pub bootstrap_path: PathBuf,
     pub db_handle: RwLock<Option<Arc<Database>>>,
     pub active: RwLock<Option<Arc<ActiveRuntime>>>,
+    pub runtime_lock: AsyncMutex<()>,
+    pub shutdown_lock: AsyncMutex<()>,
     pub auth_sessions: AsyncMutex<HashMap<String, PendingAuthSession>>,
     pub pending_primary_account: RwLock<Option<AccountId>>,
     pub pending_storage: RwLock<Option<(PathBuf, PathBuf, u64)>>,
+    pub pending_language: RwLock<Option<Language>>,
     pub latest_update: RwLock<Option<UpdateInfo>>,
     pub quitting: AtomicBool,
+    pub booting: AtomicBool,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub sync_wake: Arc<Notify>,
     pub boot_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -193,11 +255,15 @@ impl AppState {
             bootstrap_path,
             db_handle: RwLock::new(None),
             active: RwLock::new(None),
+            runtime_lock: AsyncMutex::new(()),
+            shutdown_lock: AsyncMutex::new(()),
             auth_sessions: AsyncMutex::new(HashMap::new()),
             pending_primary_account: RwLock::new(None),
             pending_storage: RwLock::new(None),
+            pending_language: RwLock::new(None),
             latest_update: RwLock::new(None),
             quitting: AtomicBool::new(false),
+            booting: AtomicBool::new(false),
             app_handle: RwLock::new(None),
             sync_wake: Arc::new(Notify::new()),
             boot_task: Mutex::new(None),
@@ -215,15 +281,76 @@ impl AppState {
     }
 
     pub fn is_quitting(&self) -> bool {
-        self.quitting.load(Ordering::Relaxed)
+        self.quitting.load(Ordering::Acquire)
     }
 
     pub fn mark_quitting(&self) {
-        self.quitting.store(true, Ordering::Relaxed);
+        self.quitting.store(true, Ordering::Release);
+    }
+
+    pub fn is_booting(&self) -> bool {
+        self.booting.load(Ordering::Acquire)
+    }
+
+    pub fn set_pending_language(&self, language: Language) {
+        if let Ok(mut g) = self.pending_language.write() {
+            *g = Some(language);
+        }
+    }
+
+    pub fn pending_language(&self) -> Option<Language> {
+        self.pending_language.read().ok().and_then(|g| *g)
+    }
+
+    /// Returns the persisted DB language, falling back to pending Step-1 language and then EN.
+    pub fn effective_language(&self) -> Language {
+        self.open_or_get_db()
+            .ok()
+            .flatten()
+            .and_then(|db| db.load_local_config().ok().flatten())
+            .map(|c| c.language)
+            .or_else(|| self.pending_language())
+            .unwrap_or(Language::En)
     }
 
     pub fn active_runtime(&self) -> Option<Arc<ActiveRuntime>> {
         self.active.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Aborts and awaits any in-flight startup `boot_task` so lifecycle transitions
+    /// (`relocate_storage`, `restore_vault_from_snapshot`, `init_new_vault`, `shutdown_gracefully`)
+    /// can never be clobbered by a slow background boot.
+    pub async fn abort_and_await_boot_task(&self) {
+        if let Some(boot) = self.boot_task.lock().ok().and_then(|mut g| g.take()) {
+            boot.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), boot).await;
+        }
+        self.booting.store(false, Ordering::Release);
+    }
+
+    /// Drains all active in-flight Telegram login sessions and shuts down their transports.
+    pub async fn cleanup_auth_sessions(&self) {
+        let sessions: Vec<PendingAuthSession> = {
+            let mut g = self.auth_sessions.lock().await;
+            g.drain().map(|(_, s)| s).collect()
+        };
+        if let Ok(mut g) = self.pending_primary_account.write() {
+            *g = None;
+        }
+        for s in sessions {
+            s.transport.shutdown().await;
+        }
+    }
+
+    /// Flushes and disconnects the active runtime before `update.install` WITHOUT setting
+    /// `quitting = true`, so a failed installer launch can cleanly re-activate the vault.
+    pub async fn suspend_runtime_for_update(&self) {
+        self.abort_and_await_boot_task().await;
+        let _rt_guard = self.runtime_lock.lock().await;
+        if let Some(rt) = self.active.write().ok().and_then(|mut g| g.take()) {
+            rt.shutdown().await;
+        }
+        self.cleanup_auth_sessions().await;
     }
 
     pub fn open_or_get_db(&self) -> Result<Option<Arc<Database>>> {
@@ -269,6 +396,9 @@ impl AppState {
         cfg.sync_root = sync_root.clone();
         cfg.data_dir = data_dir.clone();
         cfg.cache_limit_bytes = cache_limit_bytes;
+        if let Some(lang) = self.pending_language() {
+            cfg.language = lang;
+        }
         db.save_local_config(&cfg)?;
 
         if let Ok(mut g) = self.pending_storage.write() {
@@ -321,6 +451,16 @@ impl AppState {
 
     /// Attempts to unlock and start the full vault runtime from `bootstrap.json` on startup.
     pub async fn try_auto_activate(&self, rt_handle: Handle) -> Result<bool> {
+        self.booting.store(true, Ordering::Release);
+        struct BootGuard<'a>(&'a AtomicBool);
+        impl Drop for BootGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _boot_guard = BootGuard(&self.booting);
+
+        let _rt_guard = self.runtime_lock.lock().await;
         let Some(ptr) = load_bootstrap(&self.bootstrap_path)? else {
             return Ok(false);
         };
@@ -341,14 +481,29 @@ impl AppState {
         if primary.channel_id == 0 {
             return Ok(false);
         }
-        self.activate_runtime(db, Arc::new(keys), salt, ptr.sync_root, ptr.data_dir, rt_handle)
+        self.activate_runtime_locked(db, Arc::new(keys), salt, ptr.sync_root, ptr.data_dir, rt_handle)
             .await?;
         Ok(true)
     }
 
     /// Starts `TgPool`, `StorageEngine`, `CfApi` Sync Root + Explorer sidebar, `LocalSyncManager`,
-    /// and background workers for an initialized vault.
+    /// and background workers for an initialized vault (serialized via `runtime_lock`).
     pub async fn activate_runtime(
+        &self,
+        db: Arc<Database>,
+        keys: Arc<MasterKeys>,
+        vault_salt: [u8; TM2B_SALT_SIZE],
+        sync_root: PathBuf,
+        data_dir: PathBuf,
+        rt_handle: Handle,
+    ) -> Result<Arc<ActiveRuntime>> {
+        let _rt_guard = self.runtime_lock.lock().await;
+        self.activate_runtime_locked(db, keys, vault_salt, sync_root, data_dir, rt_handle)
+            .await
+    }
+
+    /// Internal runtime activation helper; callers MUST hold `self.runtime_lock`.
+    pub(crate) async fn activate_runtime_locked(
         &self,
         db: Arc<Database>,
         keys: Arc<MasterKeys>,
@@ -374,6 +529,7 @@ impl AppState {
             device_name: default_device_name(),
             ..Default::default()
         });
+        let vault_settings = db.load_vault_settings()?;
 
         let tg_pool = Arc::new(TgPool::new());
         tg_pool.set_rate_limits(cfg.up_limit_kbps, cfg.down_limit_kbps);
@@ -381,6 +537,9 @@ impl AppState {
             let _ = tg_pool.set_proxy_url(Some(proxy.clone()));
         }
 
+        // Attach enabled transports immediately in `Connecting` state WITHOUT blocking cold boot
+        // on sequential 15s x N Telegram auth probes; concurrent probing runs in the background.
+        let mut probe_targets: Vec<(AccountRecord, Arc<dyn TgTransport>)> = Vec::new();
         for acc in db.list_accounts()? {
             if !acc.enabled {
                 continue;
@@ -390,9 +549,16 @@ impl AppState {
                 return Err(TmError::Paused);
             }
             match connect_account_transport(&db, &acc, cfg.proxy_url.clone()).await {
-                Ok(tr) => tg_pool.insert(acc.account_id, acc.role, tr),
+                Ok(tr) => {
+                    tg_pool.insert(acc.account_id, acc.role, Arc::clone(&tr));
+                    probe_targets.push((acc, tr));
+                }
                 Err(err) => {
-                    warn!(account_id = %acc.account_id, error = %err, "failed to reconnect account on startup");
+                    warn!(account_id = %acc.account_id, error = %err, "failed to attach account transport on startup");
+                    crate::append_startup_log(
+                        "WARN",
+                        &format!("account {} transport init failed: {err}", acc.account_id),
+                    );
                 }
             }
         }
@@ -410,14 +576,24 @@ impl AppState {
             .collect();
         let notified_conflicts = Arc::new(Mutex::new(initial_conflicts));
 
-        let cf_slot: Arc<Mutex<Option<SyncRootHandle>>> = Arc::new(Mutex::new(None));
+        let cf_slot: CfSlot = Arc::new(RwLock::new(None));
+        let local_sync_slot: LocalSyncSlot = Arc::new(RwLock::new(None));
+
         let cf_slot_hook = Arc::clone(&cf_slot);
         let db_hook = Arc::clone(&db);
+        let sync_root_hook = sync_root.clone();
+        let ls_slot_hook = Arc::clone(&local_sync_slot);
         let app_hook = self.get_app_handle();
         let notified_hook = Arc::clone(&notified_conflicts);
         let remote_hook: RemoteChangeHook = Arc::new(move |evt| {
             let check_conflicts = matches!(evt, RemoteChangeEvent::FileUpdated { .. });
-            handle_remote_change_event(&cf_slot_hook, &db_hook, evt);
+            handle_remote_change_event(
+                &cf_slot_hook,
+                &db_hook,
+                &sync_root_hook,
+                &ls_slot_hook,
+                evt,
+            );
             if check_conflicts {
                 emit_new_conflicts(&db_hook, app_hook.as_ref(), &notified_hook);
             }
@@ -436,14 +612,24 @@ impl AppState {
         if let Err(err) = std::fs::create_dir_all(&sync_root) {
             warn!(error = %err, "failed to create sync root directory");
         }
-        let cf_cfg = SyncRootConfig::new(sync_root.clone());
+        let cf_port = Arc::new(
+            EngineCfPort::new(Arc::clone(&engine), sync_root.clone())
+                .with_cf_slot(Arc::clone(&cf_slot))
+                .with_local_sync_slot(Arc::clone(&local_sync_slot)),
+        );
+        let cf_cfg = SyncRootConfig::new(sync_root.clone())
+            .with_cache_limit_bytes(cfg.cache_limit_bytes)
+            .with_read_ahead_bytes(vault_settings.read_ahead_bytes);
         let cf_handle = match register_sync_root(&cf_cfg).and_then(|()| {
-            let _ = register_explorer_sidebar(&sync_root, None);
-            let port = Arc::new(
-                EngineCfPort::new(Arc::clone(&engine), sync_root.clone())
-                    .with_cf_slot(Arc::clone(&cf_slot)),
+            let _ = register_sync_root_manager(
+                TELEMOUNT_SYNC_ROOT_ID,
+                TELEMOUNT_DISPLAY_NAME,
+                &sync_root,
+                None,
             );
-            SyncRootHandle::connect(&cf_cfg, port, rt_handle.clone())
+            let _ = register_explorer_sidebar(&sync_root, None);
+            let port_dyn: Arc<dyn tm_cfapi::CfBackendPort> = cf_port.clone();
+            SyncRootHandle::connect(&cf_cfg, port_dyn, rt_handle.clone())
         }) {
             Ok(h) => {
                 info!(sync_root = %sync_root.display(), "CfApi Sync Root mounted");
@@ -451,27 +637,51 @@ impl AppState {
             }
             Err(err) => {
                 warn!(sync_root = %sync_root.display(), error = %err, "CfApi mount unavailable; continuing in engine-only mode");
+                crate::append_startup_log(
+                    "WARN",
+                    &format!(
+                        "CfApi mount unavailable at '{}': {err}",
+                        sync_root.display()
+                    ),
+                );
                 None
             }
         };
         let cf_mounted = cf_handle.is_some();
-        if let Ok(mut g) = cf_slot.lock() {
+        if let Ok(mut g) = cf_slot.write() {
             *g = cf_handle;
         }
 
         // Start event-driven Local Folder Sync (`ReadDirectoryChangesW`).
-        let ls_cfg = LocalSyncConfig::new(sync_root.clone(), data_dir.clone(), cfg.device_name.clone());
-        let ls_port = Arc::new(EngineLocalSyncPort::new(Arc::clone(&engine)));
+        let ls_cfg =
+            LocalSyncConfig::new(sync_root.clone(), data_dir.clone(), cfg.device_name.clone());
+        let ls_port = Arc::new(
+            EngineLocalSyncPort::new(Arc::clone(&engine))
+                .with_cf_slot(Arc::clone(&cf_slot))
+                .with_app_handle(self.get_app_handle()),
+        );
         let local_sync = Arc::new(LocalSyncManager::new(ls_port, ls_cfg));
+        if let Ok(mut g) = local_sync_slot.write() {
+            *g = Some(Arc::clone(&local_sync));
+        }
+
         if let Ok(Some(raw)) = db.get_local_kv(KV_GLOBAL_IGNORE_JSON)
             && let Ok(patterns) = serde_json::from_str::<Vec<String>>(&raw)
             && let Err(err) = local_sync.set_global_ignore_patterns(&patterns)
         {
             warn!(error = %err, "failed to apply global ignore patterns on startup");
         }
-        for pair in db.list_local_sync_pairs()? {
-            if let Err(err) = local_sync.add_pair(pair) {
-                warn!(error = %err, "failed to register local sync pair on startup");
+        for mut pair in db.list_local_sync_pairs()? {
+            if let Err(err) = local_sync.register_persisted_pair(pair.clone()) {
+                warn!(
+                    pair_id = %pair.pair_id,
+                    path = %pair.local_path.display(),
+                    error = %err,
+                    "persisted local sync pair invalid/overlapping on startup; marking disabled in DB"
+                );
+                pair.enabled = false;
+                pair.last_error = Some(err.to_string());
+                let _ = db.upsert_local_sync_pair(&pair);
             }
         }
         if cfg.sync_paused {
@@ -481,15 +691,31 @@ impl AppState {
             warn!(error = %err, "failed to start local sync watcher");
         }
 
+        // Persist LocalSync `last_scan_at` / `last_error` / `enabled` transitions back into SQLite.
+        let mut ls_rx = local_sync.subscribe_status();
+        let db_ls_persist = Arc::clone(&db);
+        let ls_status_handle = tokio::spawn(async move {
+            while ls_rx.changed().await.is_ok() {
+                let snap = ls_rx.borrow().clone();
+                let db_clone = Arc::clone(&db_ls_persist);
+                let _ = tokio::task::spawn_blocking(move || {
+                    persist_local_sync_snapshot(&db_clone, &snap);
+                })
+                .await;
+            }
+        });
+
         // Background flush loop (packs, outbox, mirrors, pending deletes, retention).
         let bg_handle = engine.spawn_background_loop(Duration::from_secs(10));
 
-        // Periodic multi-device OpLog pull loop woken immediately by `self.sync_wake`.
+        // Periodic multi-device OpLog pull & connection recovery loop woken immediately by `self.sync_wake`.
         let periodic_engine = Arc::clone(&engine);
         let periodic_db = Arc::clone(&db);
         let periodic_app = self.get_app_handle();
         let periodic_notified = Arc::clone(&notified_conflicts);
         let periodic_wake = Arc::clone(&self.sync_wake);
+        let periodic_cf = Arc::clone(&cf_slot);
+        let periodic_ls = Arc::clone(&local_sync);
         let periodic_handle = tokio::spawn(async move {
             loop {
                 let interval =
@@ -498,19 +724,32 @@ impl AppState {
                     _ = periodic_wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(interval.max(10))) => {}
                 }
-                if periodic_engine.is_paused() {
-                    continue;
-                }
-                if !load_md_sync_enabled(&periodic_db).unwrap_or(true) {
-                    continue;
-                }
-                if periodic_engine.tg_pool().primary().is_none() {
-                    continue;
-                }
-                if let Ok(rep) = periodic_engine.pull_remote_ops().await
-                    && rep.conflicts_detected > 0
+                let before = snapshot_pool_connectivity(periodic_engine.tg_pool());
+                reconcile_pool_connections(&periodic_db, &periodic_engine).await;
+                if !periodic_engine.is_paused()
+                    && load_md_sync_enabled(&periodic_db).unwrap_or(true)
+                    && periodic_engine.tg_pool().primary().is_some()
+                    && let Ok(rep) = periodic_engine.pull_remote_ops().await
                 {
-                    emit_new_conflicts(&periodic_db, periodic_app.as_ref(), &periodic_notified);
+                    if rep.ops_applied > 0 {
+                        periodic_ls.notify_remote_paths_changed(&[]);
+                    }
+                    if rep.conflicts_detected > 0 {
+                        emit_new_conflicts(
+                            &periodic_db,
+                            periodic_app.as_ref(),
+                            &periodic_notified,
+                        );
+                    }
+                }
+                let after = snapshot_pool_connectivity(periodic_engine.tg_pool());
+                if after != before {
+                    emit_dashboard_event(periodic_app.as_ref(), &periodic_engine, &periodic_cf);
+                    if let Some(app) = periodic_app.as_ref()
+                        && let Some(st) = app.try_state::<Arc<AppState>>()
+                    {
+                        crate::tray::refresh_tray_menu(app, &st);
+                    }
                 }
             }
         });
@@ -527,7 +766,7 @@ impl AppState {
                     .flatten()
                     .map(|c| c.cache_limit_bytes)
                     .unwrap_or(tm_core::DEFAULT_CACHE_LIMIT_BYTES);
-                let space = cf_lru.lock().ok().and_then(|g| {
+                let space = cf_lru.read().ok().and_then(|g| {
                     g.as_ref().map(|h| Arc::clone(h.space_manager()))
                 });
                 if let Some(sm) = space {
@@ -541,12 +780,15 @@ impl AppState {
             db: Arc::clone(&db),
             engine,
             cf_handle: cf_slot,
+            cf_port,
             local_sync,
             sync_root,
             data_dir,
             bg_handle: Mutex::new(Some(bg_handle)),
             periodic_handle: Mutex::new(Some(periodic_handle)),
             lru_handle: Mutex::new(Some(lru_handle)),
+            startup_probe_handle: Mutex::new(None),
+            ls_status_handle: Mutex::new(Some(ls_status_handle)),
         });
 
         if self.is_quitting() {
@@ -554,29 +796,97 @@ impl AppState {
             return Err(TmError::Paused);
         }
 
+        // Publish `self.active` IMMEDIATELY so UI & Tray never hit cold-boot "not initialized" races.
         if let Ok(mut g) = self.active.write() {
             *g = Some(Arc::clone(&runtime));
         }
         if let Ok(mut g) = self.db_handle.write() {
-            *g = Some(db);
+            *g = Some(Arc::clone(&db));
         }
 
-        // Reconcile local CfApi placeholders against the active catalog in the background.
-        if cf_mounted {
-            let rt_rec = Arc::clone(&runtime);
-            tokio::task::spawn_blocking(move || {
-                if let Err(err) = rt_rec.reconcile_catalog_placeholders() {
-                    warn!(error = %err, "catalog placeholder reconciliation failed");
+        let app_for_bg = self.get_app_handle();
+        emit_dashboard_event(app_for_bg.as_ref(), &runtime.engine, &runtime.cf_handle);
+        if let Some(app) = app_for_bg.as_ref() {
+            crate::tray::refresh_tray_menu(app, self);
+        }
+
+        // Spawn concurrent background account probe/heal + placeholder reconcile + startup dirty/LocalSync pass.
+        let rt_bg = Arc::clone(&runtime);
+        let db_bg = Arc::clone(&db);
+        let sync_paused_initial = cfg.sync_paused;
+        let startup_probe_handle = tokio::spawn(async move {
+            // 1) Reconcile CfApi catalog placeholders concurrently with Telegram auth probes.
+            let reconcile_fut = async {
+                if cf_mounted {
+                    let rt_rec = Arc::clone(&rt_bg);
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        rt_rec.reconcile_catalog_placeholders()
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(TmError::Internal(format!("reconcile join: {e}"))))
+                    {
+                        warn!(error = %err, "catalog placeholder reconciliation failed");
+                    }
                 }
-            });
+            };
+
+            let probe_fut = async {
+                use futures::future::join_all;
+                let futs = probe_targets.into_iter().map(|(acc, tr)| {
+                    let db_probe = Arc::clone(&db_bg);
+                    async move {
+                        let authorized = probe_account_auth(&tr, acc.account_id).await;
+                        if authorized
+                            && acc.channel_id != 0
+                            && let Err(err) = tr
+                                .resolve_channel(acc.channel_id, acc.channel_access_hash)
+                                .await
+                            && tm_tg::is_channel_invalid_error(&err)
+                            && let Err(heal_err) =
+                                heal_account_channel_hash(&db_probe, &acc, &tr).await
+                        {
+                            warn!(
+                                account_id = %acc.account_id,
+                                channel_id = acc.channel_id,
+                                error = %heal_err,
+                                "failed to self-heal corrupted channel_access_hash on startup"
+                            );
+                        }
+                    }
+                });
+                join_all(futs).await;
+            };
+
+            tokio::join!(reconcile_fut, probe_fut);
+
+            emit_dashboard_event(app_for_bg.as_ref(), &rt_bg.engine, &rt_bg.cf_handle);
+            if let Some(app) = app_for_bg.as_ref()
+                && let Some(st) = app.try_state::<Arc<AppState>>()
+            {
+                crate::tray::refresh_tray_menu(app, &st);
+            }
+
+            // 2) Startup dirty-node retry + CfApi dirty disk scan + initial LocalSync reconcile.
+            if !sync_paused_initial && !rt_bg.engine.is_paused() {
+                let rt_dirty = Arc::clone(&rt_bg);
+                let rt_ls = Arc::clone(&rt_bg);
+                let dirty_fut = async move {
+                    rt_dirty.retry_dirty_nodes().await;
+                };
+                let ls_fut = async move {
+                    if let Err(err) = rt_ls.local_sync.reconcile_now().await
+                        && !matches!(err, TmError::Paused)
+                    {
+                        warn!(error = %err, "startup local sync reconciliation failed");
+                    }
+                };
+                tokio::join!(dirty_fut, ls_fut);
+            }
+        });
+        if let Ok(mut g) = runtime.startup_probe_handle.lock() {
+            *g = Some(startup_probe_handle);
         }
 
-        // Notify any already-open UI window immediately so startup never stalls on AuthRequired.
-        if let Some(app) = self.get_app_handle()
-            && let Ok(ov) = runtime.engine.dashboard_overview(cf_mounted)
-        {
-            let _ = app.emit(crate::window::EVENT_DASHBOARD, &ov);
-        }
         Ok(runtime)
     }
 
@@ -585,6 +895,7 @@ impl AppState {
         let ptr = load_bootstrap(&self.bootstrap_path)?;
         let db = self.open_or_get_db()?;
         let pending = self.pending_storage.read().ok().and_then(|g| g.clone());
+        let fallback_lang = self.pending_language().unwrap_or(Language::En);
 
         let (sync_root, data_dir, cache_limit_bytes, language) = if let Some(ref d) = db {
             if let Some(cfg) = d.load_local_config()? {
@@ -599,27 +910,27 @@ impl AppState {
                     Some(p.sync_root.to_string_lossy().into_owned()),
                     Some(p.data_dir.to_string_lossy().into_owned()),
                     tm_core::DEFAULT_CACHE_LIMIT_BYTES,
-                    Language::En,
+                    fallback_lang,
                 )
             } else {
-                (None, None, tm_core::DEFAULT_CACHE_LIMIT_BYTES, Language::En)
+                (None, None, tm_core::DEFAULT_CACHE_LIMIT_BYTES, fallback_lang)
             }
         } else if let Some((sr, dd, lim)) = pending {
             (
                 Some(sr.to_string_lossy().into_owned()),
                 Some(dd.to_string_lossy().into_owned()),
                 lim,
-                Language::En,
+                fallback_lang,
             )
         } else if let Some(ref p) = ptr {
             (
                 Some(p.sync_root.to_string_lossy().into_owned()),
                 Some(p.data_dir.to_string_lossy().into_owned()),
                 tm_core::DEFAULT_CACHE_LIMIT_BYTES,
-                Language::En,
+                fallback_lang,
             )
         } else {
-            (None, None, tm_core::DEFAULT_CACHE_LIMIT_BYTES, Language::En)
+            (None, None, tm_core::DEFAULT_CACHE_LIMIT_BYTES, fallback_lang)
         };
 
         let has_bootstrap = ptr.is_some();
@@ -667,15 +978,42 @@ impl AppState {
         })
     }
 
-    /// Safely relocates `sync_root` and/or `data_dir`: validates paths, shuts down active
-    /// runtime & disconnects old CfApi handle before unregistering, WAL-checkpoints and copies
-    /// `telemount.db` + `packs/`, updates `bootstrap.json` unconditionally, and re-activates.
+    /// Safely relocates `sync_root` and/or `data_dir`:
+    /// - Aborts any in-flight `boot_task` and serializes under `runtime_lock`.
+    /// - Shuts down active runtime, runs `wal_checkpoint_truncate()` and drops the old DB handle
+    ///   in `spawn_blocking`.
+    /// - Removes stale destination `-wal`/`-shm` BEFORE copying `telemount.db` + `packs/`,
+    ///   verifies the migrated DB opens cleanly, and rewrites `pending_packs.local_path`.
+    /// - Updates `bootstrap.json` and unregisters the old Sync Root / SyncRootManager ONLY AFTER
+    ///   the copy + DB verification succeeds, restoring the previous runtime on failure!
     pub async fn relocate_storage(
         &self,
         old_sync_root: &Path,
         old_data_dir: &Path,
         new_sync_root: &Path,
         new_data_dir: &Path,
+        rt_handle: Handle,
+    ) -> Result<()> {
+        self.relocate_storage_with_proxy(
+            old_sync_root,
+            old_data_dir,
+            new_sync_root,
+            new_data_dir,
+            None,
+            rt_handle,
+        )
+        .await
+    }
+
+    /// Relocates storage paths and optionally updates `local_config.proxy_url` in the migrated DB
+    /// BEFORE re-activating the runtime so combined path + proxy saves start directly on the new proxy.
+    pub async fn relocate_storage_with_proxy(
+        &self,
+        old_sync_root: &Path,
+        old_data_dir: &Path,
+        new_sync_root: &Path,
+        new_data_dir: &Path,
+        proxy_override: Option<Option<String>>,
         rt_handle: Handle,
     ) -> Result<()> {
         if new_sync_root.as_os_str().is_empty() || new_data_dir.as_os_str().is_empty() {
@@ -690,101 +1028,307 @@ impl AppState {
             ));
         }
 
-        let sync_changed = old_sync_root != new_sync_root;
-        let data_changed = old_data_dir != new_data_dir;
+        self.abort_and_await_boot_task().await;
+        let _rt_guard = self.runtime_lock.lock().await;
 
-        // Shut down active runtime first (disconnects old CfApi, stops watcher, WAL checkpoints DB).
+        let sync_changed = !same_storage_path(old_sync_root, new_sync_root);
+        let data_changed = !same_storage_path(old_data_dir, new_data_dir);
+        if !sync_changed && !data_changed {
+            return Ok(());
+        }
+        let prev_bootstrap = load_bootstrap(&self.bootstrap_path).ok().flatten();
+        let was_active = self.active_runtime().is_some();
+
+        // Shut down active runtime first so SQLite + CfApi + LocalSync release all handles.
         if let Some(prev) = self.active.write().ok().and_then(|mut g| g.take()) {
             prev.shutdown().await;
         }
-        if sync_changed && !old_sync_root.as_os_str().is_empty() {
-            let _ = unregister_sync_root(old_sync_root);
-            let _ = unregister_explorer_sidebar();
-        }
 
-        std::fs::create_dir_all(new_sync_root)?;
-        std::fs::create_dir_all(new_data_dir)?;
-
-        let new_db = if data_changed {
-            // Checkpoint and copy DB + packs/ BEFORE updating bootstrap.json.
-            if let Some(old_db) = self.db_handle.write().ok().and_then(|mut g| g.take()) {
-                let _ = old_db.wal_checkpoint();
-                drop(old_db);
-            }
-            let old_db_path = old_data_dir.join(tm_core::DB_FILE_NAME);
-            let new_db_path = new_data_dir.join(tm_core::DB_FILE_NAME);
-            if old_db_path.exists() {
-                std::fs::copy(&old_db_path, &new_db_path)?;
-                // Copy optional WAL/SHM only if non-empty (checkpoint normally folded them).
-                for suffix in ["-wal", "-shm"] {
-                    let src = old_data_dir.join(format!("{}{suffix}", tm_core::DB_FILE_NAME));
-                    let dst = new_data_dir.join(format!("{}{suffix}", tm_core::DB_FILE_NAME));
-                    if src.exists()
-                        && std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0) > 0
-                        && !dst.exists()
-                    {
-                        std::fs::copy(&src, &dst)?;
-                    }
-                }
-            }
-            let old_packs = old_data_dir.join(tm_core::PACKS_DIR_NAME);
-            let new_packs = new_data_dir.join(tm_core::PACKS_DIR_NAME);
-            if old_packs.is_dir() {
-                copy_dir_recursive(&old_packs, &new_packs)?;
-            }
-            // Verify migrated DB opens cleanly before rewriting bootstrap.json.
-            let opened = Arc::new(Database::open(&new_db_path)?);
-            if let Ok(mut g) = self.db_handle.write() {
-                *g = Some(Arc::clone(&opened));
-            }
-            Some(opened)
+        let old_db_owned = if data_changed {
+            self.db_handle.write().ok().and_then(|mut g| g.take())
         } else {
-            self.open_or_get_db()?
+            None
         };
 
-        // Always update bootstrap.json unconditionally (even when no runtime was active).
+        let old_dd = old_data_dir.to_path_buf();
+        let new_sr = new_sync_root.to_path_buf();
+        let new_dd = new_data_dir.to_path_buf();
+
+        // Perform WAL truncate checkpoint, DB/packs copy, verification, and pending_packs rewrite
+        // inside `spawn_blocking` BEFORE mutating bootstrap.json or unregistering old Sync Root.
+        let migration_res: Result<Option<Arc<Database>>> =
+            tokio::task::spawn_blocking(move || -> Result<Option<Arc<Database>>> {
+                std::fs::create_dir_all(&new_sr)?;
+                std::fs::create_dir_all(&new_dd)?;
+                if !data_changed {
+                    return Ok(None);
+                }
+
+                if let Some(old_db) = old_db_owned {
+                    let _ = old_db.wal_checkpoint_truncate();
+                    drop(old_db);
+                }
+
+                let old_db_path = old_dd.join(tm_core::DB_FILE_NAME);
+                let new_db_path = new_dd.join(tm_core::DB_FILE_NAME);
+                if old_db_path.exists() {
+                    // Always remove stale destination WAL/SHM before copying so old WAL frames
+                    // can never corrupt the freshly copied database.
+                    for suffix in ["-wal", "-shm"] {
+                        let dst = new_dd.join(format!("{}{suffix}", tm_core::DB_FILE_NAME));
+                        if dst.exists() {
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                    }
+                    std::fs::copy(&old_db_path, &new_db_path)?;
+                    // Copy WAL/SHM only if non-empty after TRUNCATE checkpoint.
+                    for suffix in ["-wal", "-shm"] {
+                        let src = old_dd.join(format!("{}{suffix}", tm_core::DB_FILE_NAME));
+                        let dst = new_dd.join(format!("{}{suffix}", tm_core::DB_FILE_NAME));
+                        if src.exists()
+                            && std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0) > 0
+                        {
+                            std::fs::copy(&src, &dst)?;
+                        }
+                    }
+                }
+
+                let old_packs = old_dd.join(tm_core::PACKS_DIR_NAME);
+                let new_packs = new_dd.join(tm_core::PACKS_DIR_NAME);
+                if old_packs.is_dir() {
+                    copy_dir_recursive(&old_packs, &new_packs)?;
+                }
+
+                // Verify migrated DB opens cleanly and rewrite staged pack paths.
+                let opened = Arc::new(Database::open(&new_db_path)?);
+                let _ = opened.rewrite_pending_pack_paths(&new_packs)?;
+                Ok(Some(opened))
+            })
+            .await
+            .map_err(|e| TmError::Internal(format!("relocate_storage task failed: {e}")))?;
+
+        let new_db = match migration_res {
+            Ok(Some(opened)) => Some(opened),
+            Ok(None) => self.open_or_get_db()?,
+            Err(err) => {
+                // Rollback: restore previous DB handle and re-activate previous runtime!
+                warn!(error = %err, "storage relocation copy/verify failed; restoring previous runtime");
+                self.restore_previous_runtime_locked(
+                    old_sync_root,
+                    old_data_dir,
+                    was_active,
+                    rt_handle,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        // Disable any persisted LocalSync pairs that now overlap the relocated protected paths.
+        if let Some(ref db) = new_db {
+            disable_overlapping_pairs_in_db(db, new_sync_root, new_data_dir);
+            if let Ok(Some(mut cfg)) = db.load_local_config() {
+                cfg.sync_root = new_sync_root.to_path_buf();
+                cfg.data_dir = new_data_dir.to_path_buf();
+                if let Some(ref new_proxy) = proxy_override {
+                    cfg.proxy_url = new_proxy.clone();
+                }
+                let _ = db.save_local_config(&cfg);
+            }
+            if let Ok(mut g) = self.db_handle.write() {
+                *g = Some(Arc::clone(db));
+            }
+        }
+
+        // Only now that migration succeeded: persist bootstrap.json and unregister old Sync Root.
         let ptr = BootstrapPointer::new(
             new_data_dir.to_path_buf(),
             new_sync_root.to_path_buf(),
             unix_now_ms(),
         );
-        save_bootstrap(&self.bootstrap_path, &ptr)?;
+        if let Err(err) = save_bootstrap(&self.bootstrap_path, &ptr) {
+            warn!(error = %err, "failed to save relocated bootstrap.json; restoring previous runtime");
+            self.restore_previous_runtime_locked(
+                old_sync_root,
+                old_data_dir,
+                was_active,
+                rt_handle,
+            )
+            .await;
+            return Err(err);
+        }
+
+        if sync_changed && !old_sync_root.as_os_str().is_empty() {
+            let _ = unregister_sync_root(old_sync_root);
+            let _ = unregister_sync_root_manager(TELEMOUNT_SYNC_ROOT_ID);
+            let _ = unregister_explorer_sidebar();
+        }
 
         // Re-activate runtime cleanly if vault keys & primary account are present.
         if let Some(db) = new_db
             && let Some((keys, salt)) = Self::load_vault_keys(&db)?
             && let Some(primary) = db.get_primary_account()?
             && primary.channel_id != 0
+            && let Err(err) = self
+                .activate_runtime_locked(
+                    db,
+                    Arc::new(keys),
+                    salt,
+                    new_sync_root.to_path_buf(),
+                    new_data_dir.to_path_buf(),
+                    rt_handle.clone(),
+                )
+                .await
         {
-            self.activate_runtime(
-                db,
-                Arc::new(keys),
-                salt,
-                new_sync_root.to_path_buf(),
-                new_data_dir.to_path_buf(),
+            warn!(error = %err, "failed to activate relocated runtime; rolling back");
+            if let Some(old_ptr) = prev_bootstrap {
+                let _ = save_bootstrap(&self.bootstrap_path, &old_ptr);
+            }
+            self.restore_previous_runtime_locked(
+                old_sync_root,
+                old_data_dir,
+                was_active,
                 rt_handle,
             )
-            .await?;
+            .await;
+            return Err(err);
         }
         Ok(())
     }
 
-    /// Gracefully shuts down boot task, active background services, and Telegram transports.
-    pub async fn shutdown_gracefully(&self) {
-        self.mark_quitting();
-        if let Some(boot) = self.boot_task.lock().ok().and_then(|mut g| g.take()) {
-            boot.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), boot).await;
+    async fn restore_previous_runtime_locked(
+        &self,
+        old_sync_root: &Path,
+        old_data_dir: &Path,
+        was_active: bool,
+        rt_handle: Handle,
+    ) {
+        let old_db_path = old_data_dir.join(tm_core::DB_FILE_NAME);
+        if !old_db_path.exists() {
+            return;
         }
+        let Ok(old_db) = Database::open(&old_db_path).map(Arc::new) else {
+            return;
+        };
+        if let Ok(mut g) = self.db_handle.write() {
+            *g = Some(Arc::clone(&old_db));
+        }
+        if !was_active {
+            return;
+        }
+        if let Ok(Some((keys, salt))) = Self::load_vault_keys(&old_db)
+            && let Ok(Some(primary)) = old_db.get_primary_account()
+            && primary.channel_id != 0
+        {
+            let _ = self
+                .activate_runtime_locked(
+                    old_db,
+                    Arc::new(keys),
+                    salt,
+                    old_sync_root.to_path_buf(),
+                    old_data_dir.to_path_buf(),
+                    rt_handle,
+                )
+                .await;
+        }
+    }
+
+    /// Gracefully shuts down boot task, active background services, and Telegram transports.
+    ///
+    /// Serialized under `shutdown_lock` so concurrent Quit triggers await completion instead of
+    /// returning early and terminating the process mid-flush or mid-WAL-checkpoint.
+    pub async fn shutdown_gracefully(&self) {
+        let _sd_guard = self.shutdown_lock.lock().await;
+        self.mark_quitting();
+        self.abort_and_await_boot_task().await;
+        let _rt_guard = self.runtime_lock.lock().await;
         if let Some(rt) = self.active.write().ok().and_then(|mut g| g.take()) {
             rt.shutdown().await;
         }
-        let sessions: Vec<PendingAuthSession> = {
-            let mut g = self.auth_sessions.lock().await;
-            g.drain().map(|(_, s)| s).collect()
-        };
-        for s in sessions {
-            s.transport.shutdown().await;
+        self.cleanup_auth_sessions().await;
+    }
+}
+
+pub(crate) fn normalize_path_for_compare(p: &Path) -> String {
+    let resolved = if p.is_absolute() {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    } else {
+        p.to_path_buf()
+    };
+    let s = resolved.to_string_lossy();
+    let stripped = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+    let unified = stripped.replace('/', "\\");
+    let is_unc = unified.starts_with(r"\\");
+    let collapsed = unified
+        .split('\\')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("\\");
+    let normalized = if is_unc {
+        format!(r"\\{collapsed}")
+    } else if collapsed.len() == 2 && collapsed.as_bytes()[1] == b':' {
+        format!(r"{collapsed}\")
+    } else {
+        collapsed
+    };
+    normalized.to_lowercase()
+}
+
+/// Compares two storage paths case-insensitively and ignoring Windows trailing-slash / `\\?\`
+/// differences so editing `D:\TeleMountData` -> `d:\telemountdata\` never triggers self-copying.
+pub(crate) fn same_storage_path(a: &Path, b: &Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
+}
+
+pub(crate) fn disable_overlapping_pairs_in_db(
+    db: &Database,
+    sync_root: &Path,
+    data_dir: &Path,
+) {
+    let Ok(pairs) = db.list_local_sync_pairs() else {
+        return;
+    };
+    for mut pair in pairs {
+        let overlaps_sr = !sync_root.as_os_str().is_empty()
+            && tm_core::is_path_overlapping(&pair.local_path, sync_root);
+        let overlaps_dd = !data_dir.as_os_str().is_empty()
+            && tm_core::is_path_overlapping(&pair.local_path, data_dir);
+        if overlaps_sr || overlaps_dd {
+            let target = if overlaps_sr {
+                "Sync Root"
+            } else {
+                "data directory"
+            };
+            pair.enabled = false;
+            pair.last_error = Some(format!(
+                "disabled: '{}' now overlaps TeleMount {target}",
+                pair.local_path.display()
+            ));
+            let _ = db.upsert_local_sync_pair(&pair);
+        }
+    }
+}
+
+pub(crate) fn persist_local_sync_snapshot(
+    db: &Database,
+    snap: &tm_localsync::LocalSyncStatusSnapshot,
+) {
+    let Ok(persisted) = db.list_local_sync_pairs() else {
+        return;
+    };
+    for mut pair in persisted {
+        if let Some(live) = snap.pairs.iter().find(|p| p.pair_id == pair.pair_id)
+            && (pair.enabled != live.enabled
+                || pair.last_scan_at != live.last_scan_at
+                || pair.last_error != live.last_error)
+        {
+            pair.enabled = live.enabled;
+            pair.last_scan_at = live.last_scan_at;
+            pair.last_error = live.last_error.clone();
+            let _ = db.upsert_local_sync_pair(&pair);
         }
     }
 }
@@ -804,11 +1348,183 @@ pub async fn connect_account_transport(
     Ok(Arc::new(transport))
 }
 
+/// Probes live Telegram authorization bounded by [`AUTH_PROBE_TIMEOUT`], returning `Err` on
+/// network/RPC errors or timeout so callers (like live proxy validation) can distinguish
+/// connectivity failures from unauthorized sessions.
+pub(crate) async fn probe_account_auth_result(
+    tr: &Arc<dyn TgTransport>,
+    account_id: AccountId,
+) -> Result<bool> {
+    probe_account_auth_result_with_timeout(tr, account_id, AUTH_PROBE_TIMEOUT).await
+}
+
+pub(crate) async fn probe_account_auth_result_with_timeout(
+    tr: &Arc<dyn TgTransport>,
+    account_id: AccountId,
+    timeout: Duration,
+) -> Result<bool> {
+    match tokio::time::timeout(timeout, tr.is_authorized()).await {
+        Ok(Ok(true)) => Ok(true),
+        Ok(Ok(false)) => {
+            warn!(%account_id, "account session is unauthorized");
+            Ok(false)
+        }
+        Ok(Err(err)) => {
+            warn!(%account_id, error = %err, "account auth probe failed");
+            Err(err)
+        }
+        Err(_) => {
+            tr.mark_connection_error("connection probe timed out".into());
+            warn!(%account_id, timeout_secs = timeout.as_secs(), "account auth probe timed out");
+            Err(TmError::Telegram("connection probe timed out".into()))
+        }
+    }
+}
+
+/// Probes live Telegram authorization bounded by [`AUTH_PROBE_TIMEOUT`].
+pub(crate) async fn probe_account_auth(tr: &Arc<dyn TgTransport>, account_id: AccountId) -> bool {
+    probe_account_auth_with_timeout(tr, account_id, AUTH_PROBE_TIMEOUT).await
+}
+
+pub(crate) async fn probe_account_auth_with_timeout(
+    tr: &Arc<dyn TgTransport>,
+    account_id: AccountId,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        probe_account_auth_result_with_timeout(tr, account_id, timeout).await,
+        Ok(true)
+    )
+}
+
+pub(crate) fn snapshot_pool_connectivity(pool: &TgPool) -> Vec<(AccountId, bool)> {
+    pool.list_ids()
+        .into_iter()
+        .map(|id| {
+            let connected = pool
+                .get(id)
+                .is_some_and(|t| t.connection_state().is_connected());
+            (id, connected)
+        })
+        .collect()
+}
+
+/// Reconnects a missing enabled primary account and probes non-connected, non-unauthorized
+/// enabled accounts already in `tg_pool`.
+pub(crate) async fn reconcile_pool_connections(db: &Arc<Database>, engine: &Arc<StorageEngine>) {
+    let pool = engine.tg_pool();
+    if pool.primary().is_none()
+        && let Ok(Some(primary)) = db.get_primary_account()
+        && primary.enabled
+    {
+        let proxy_url = db
+            .load_local_config()
+            .ok()
+            .flatten()
+            .and_then(|c| c.proxy_url);
+        match connect_account_transport(db, &primary, proxy_url).await {
+            Ok(tr) => {
+                let is_still_current = || {
+                    db.get_account(primary.account_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|a| a.enabled && a.role == AccountRole::Primary)
+                        && pool.primary().is_none()
+                };
+                if !is_still_current() {
+                    tr.shutdown().await;
+                } else {
+                    let _ = probe_account_auth(&tr, primary.account_id).await;
+                    if is_still_current() {
+                        pool.insert(primary.account_id, primary.role, tr);
+                    } else {
+                        tr.shutdown().await;
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(account_id = %primary.account_id, error = %err, "periodic primary reconnect failed");
+            }
+        }
+    }
+
+    let accounts = db.list_accounts().unwrap_or_default();
+    for acc in accounts {
+        if !acc.enabled {
+            continue;
+        }
+        let Some(tr) = pool.get(acc.account_id) else {
+            continue;
+        };
+        let state = tr.connection_state();
+        if !state.is_connected()
+            && !matches!(
+                state,
+                ConnectionState::Unauthorized | ConnectionState::Disconnected
+            )
+        {
+            let _ = probe_account_auth(&tr, acc.account_id).await;
+        }
+    }
+}
+
+pub(crate) fn emit_dashboard_event(
+    app: Option<&AppHandle>,
+    engine: &StorageEngine,
+    cf_slot: &CfSlot,
+) {
+    let Some(app) = app else {
+        return;
+    };
+    let cf_mounted = cf_slot.read().map(|g| g.is_some()).unwrap_or(false);
+    if let Ok(ov) = engine.dashboard_overview(cf_mounted) {
+        let _ = app.emit(crate::window::EVENT_DASHBOARD, &ov);
+    }
+}
+
+/// Repairs a stale or JS-precision-corrupted `channel_access_hash` by refreshing accessible
+/// channels from Telegram and updating the latest DB row without clobbering `dpapi_session`.
+pub async fn heal_account_channel_hash(
+    db: &Arc<Database>,
+    acc: &AccountRecord,
+    tr: &Arc<dyn TgTransport>,
+) -> Result<Option<AccountRecord>> {
+    if acc.channel_id == 0 {
+        return Ok(None);
+    }
+    let channels = tr.list_channels().await?;
+    let Some(fresh) = channels
+        .into_iter()
+        .find(|c| c.channel_id == acc.channel_id)
+    else {
+        return Ok(None);
+    };
+    if fresh.access_hash == acc.channel_access_hash {
+        return Ok(None);
+    }
+    let mut healed = db
+        .get_account(acc.account_id)?
+        .unwrap_or_else(|| acc.clone());
+    healed.channel_access_hash = fresh.access_hash;
+    if !fresh.title.is_empty() {
+        healed.channel_title = fresh.title;
+    }
+    db.upsert_account(&healed)?;
+    info!(
+        account_id = %healed.account_id,
+        channel_id = healed.channel_id,
+        "self-healed channel_access_hash in database"
+    );
+    Ok(Some(healed))
+}
+
 pub fn load_app_settings(db: &Database) -> Result<AppSettings> {
-    let config = db.load_local_config()?.unwrap_or_else(|| LocalConfig {
+    let mut config = db.load_local_config()?.unwrap_or_else(|| LocalConfig {
         device_name: default_device_name(),
         ..Default::default()
     });
+    // Always overlay catalog-level `vault_settings` so restored snapshots are respected.
+    config.vault = db.load_vault_settings()?;
     let multi_device_sync_enabled = load_md_sync_enabled(db).unwrap_or(true);
     let multi_device_sync_interval_secs =
         load_md_sync_interval(db).unwrap_or(DEFAULT_MD_SYNC_INTERVAL_SECS);
@@ -847,16 +1563,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn collect_active_remote_entries(db: &Database) -> Result<Vec<RemoteNodeEntry>> {
+pub(crate) fn collect_active_remote_entries(db: &Database) -> Result<Vec<RemoteNodeEntry>> {
     let mut out = Vec::new();
     let mut stack = vec![ROOT_NODE_ID];
     while let Some(pid) = stack.pop() {
         for node in db.list_children(pid)? {
+            // Map `Some(ROOT_NODE_ID)` -> `None` so `build_catalog_rel_paths` recognizes top-level
+            // nodes without requiring synthetic `ROOT_NODE_ID` in the entry list.
+            let parent_id = node.parent_id.filter(|id| *id != ROOT_NODE_ID);
             if node.is_dir {
                 stack.push(node.node_id);
                 out.push(RemoteNodeEntry {
                     node_id: node.node_id,
-                    parent_id: node.parent_id,
+                    parent_id,
                     name: node.name,
                     is_dir: true,
                     size: 0,
@@ -871,7 +1590,7 @@ fn collect_active_remote_entries(db: &Database) -> Result<Vec<RemoteNodeEntry>> 
                     .unwrap_or(0);
                 out.push(RemoteNodeEntry {
                     node_id: node.node_id,
-                    parent_id: node.parent_id,
+                    parent_id,
                     name: node.name,
                     is_dir: false,
                     size,
@@ -916,57 +1635,21 @@ fn emit_new_conflicts(
 }
 
 fn handle_remote_change_event(
-    cf_slot: &Arc<Mutex<Option<SyncRootHandle>>>,
+    cf_slot: &CfSlot,
     db: &Arc<Database>,
+    sync_root: &Path,
+    local_sync_slot: &LocalSyncSlot,
     evt: RemoteChangeEvent,
 ) {
-    let Ok(guard) = cf_slot.lock() else {
-        return;
-    };
-    let Some(handle) = guard.as_ref() else {
-        return;
-    };
-    match evt {
-        RemoteChangeEvent::DirCreated { node, rel_path }
-        | RemoteChangeEvent::Restored { node, rel_path } => {
+    let mut changed_paths: Vec<String> = Vec::new();
+    match &evt {
+        RemoteChangeEvent::DirCreated { rel_path, .. }
+        | RemoteChangeEvent::Restored { rel_path, .. }
+        | RemoteChangeEvent::FileUpdated { rel_path, .. }
+        | RemoteChangeEvent::SoftDeleted { rel_path, .. }
+        | RemoteChangeEvent::HardDeleted { rel_path, .. } => {
             if !rel_path.is_empty() {
-                let size = node
-                    .current_version_id
-                    .and_then(|vid| db.get_version(vid).ok().flatten())
-                    .map(|v| v.plain_size)
-                    .unwrap_or(0);
-                let entry = RemoteNodeEntry {
-                    node_id: node.node_id,
-                    parent_id: node.parent_id,
-                    name: node.name,
-                    is_dir: node.is_dir,
-                    size,
-                    mtime_ms: node.updated_at,
-                    created_ms: node.created_at,
-                };
-                if let Err(err) = handle.upsert_remote_placeholder(&rel_path, &entry, false) {
-                    warn!(path = %rel_path, error = %err, "failed to upsert remote placeholder");
-                }
-            }
-        }
-        RemoteChangeEvent::FileUpdated {
-            node,
-            version,
-            rel_path,
-        } => {
-            if !rel_path.is_empty() {
-                let entry = RemoteNodeEntry {
-                    node_id: node.node_id,
-                    parent_id: node.parent_id,
-                    name: node.name,
-                    is_dir: false,
-                    size: version.plain_size,
-                    mtime_ms: version.mtime,
-                    created_ms: node.created_at,
-                };
-                if let Err(err) = handle.upsert_remote_placeholder(&rel_path, &entry, false) {
-                    warn!(path = %rel_path, error = %err, "failed to update remote placeholder");
-                }
+                changed_paths.push(rel_path.clone());
             }
         }
         RemoteChangeEvent::MovedOrRenamed {
@@ -974,40 +1657,170 @@ fn handle_remote_change_event(
             new_rel_path,
             ..
         } => {
-            if !old_rel_path.is_empty()
-                && !new_rel_path.is_empty()
-                && let Err(err) = handle.rename_remote_placeholder(&old_rel_path, &new_rel_path)
-            {
-                warn!(old = %old_rel_path, new = %new_rel_path, error = %err, "failed to rename remote placeholder");
+            if !old_rel_path.is_empty() {
+                changed_paths.push(old_rel_path.clone());
             }
-        }
-        RemoteChangeEvent::SoftDeleted {
-            rel_path, is_dir, ..
-        }
-        | RemoteChangeEvent::HardDeleted {
-            rel_path, is_dir, ..
-        } => {
-            if !rel_path.is_empty()
-                && let Err(err) = handle.remove_remote_placeholder(&rel_path, is_dir)
-            {
-                warn!(path = %rel_path, error = %err, "failed to remove remote placeholder");
+            if !new_rel_path.is_empty() {
+                changed_paths.push(new_rel_path.clone());
             }
         }
     }
+
+    if let Ok(guard) = cf_slot.read()
+        && let Some(handle) = guard.as_ref()
+    {
+        match evt {
+            RemoteChangeEvent::DirCreated { node, rel_path } => {
+                if !rel_path.is_empty() {
+                    let entry = RemoteNodeEntry {
+                        node_id: node.node_id,
+                        parent_id: node.parent_id.filter(|id| *id != ROOT_NODE_ID),
+                        name: node.name,
+                        is_dir: true,
+                        size: 0,
+                        mtime_ms: node.updated_at,
+                        created_ms: node.created_at,
+                    };
+                    if let Err(err) = handle.upsert_remote_placeholder(&rel_path, &entry, false) {
+                        warn!(path = %rel_path, error = %err, "failed to upsert remote dir placeholder");
+                    }
+                }
+            }
+            RemoteChangeEvent::Restored { node, rel_path } => {
+                if !rel_path.is_empty() {
+                    let size = if node.is_dir {
+                        0
+                    } else {
+                        node.current_version_id
+                            .and_then(|vid| db.get_version(vid).ok().flatten())
+                            .map(|v| v.plain_size)
+                            .unwrap_or(0)
+                    };
+                    let entry = RemoteNodeEntry {
+                        node_id: node.node_id,
+                        parent_id: node.parent_id.filter(|id| *id != ROOT_NODE_ID),
+                        name: node.name,
+                        is_dir: node.is_dir,
+                        size,
+                        mtime_ms: node.updated_at,
+                        created_ms: node.created_at,
+                    };
+                    let dehydrate = !node.is_dir;
+                    match handle.upsert_remote_placeholder(&rel_path, &entry, dehydrate) {
+                        Ok(()) => {
+                            if dehydrate {
+                                let abs = sync_root.join(rel_path.replace('/', "\\"));
+                                let phys = tm_cfapi::physical_size_on_disk(&abs).unwrap_or(0);
+                                let _ = db.set_node_hydrated_bytes(node.node_id, phys);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(path = %rel_path, error = %err, "failed to upsert restored placeholder");
+                        }
+                    }
+                }
+            }
+            RemoteChangeEvent::FileUpdated {
+                node,
+                version,
+                rel_path,
+            } => {
+                if !rel_path.is_empty() {
+                    let entry = RemoteNodeEntry {
+                        node_id: node.node_id,
+                        parent_id: node.parent_id.filter(|id| *id != ROOT_NODE_ID),
+                        name: node.name,
+                        is_dir: false,
+                        size: version.plain_size,
+                        mtime_ms: version.mtime,
+                        created_ms: node.created_at,
+                    };
+                    // Dehydrate synced placeholders on remote/restore updates so Explorer never
+                    // serves stale hydrated bytes, then sync `local_node_state.hydrated_bytes`.
+                    match handle.upsert_remote_placeholder(&rel_path, &entry, true) {
+                        Ok(()) => {
+                            let abs = sync_root.join(rel_path.replace('/', "\\"));
+                            let phys = tm_cfapi::physical_size_on_disk(&abs).unwrap_or(0);
+                            let _ = db.set_node_hydrated_bytes(node.node_id, phys);
+                        }
+                        Err(err) => {
+                            warn!(path = %rel_path, error = %err, "failed to update remote placeholder");
+                        }
+                    }
+                }
+            }
+            RemoteChangeEvent::MovedOrRenamed {
+                node_id,
+                old_rel_path,
+                new_rel_path,
+                ..
+            } => {
+                if !old_rel_path.is_empty()
+                    && !new_rel_path.is_empty()
+                    && let Err(err) = handle.rename_remote_placeholder_if_matches(
+                        &old_rel_path,
+                        &new_rel_path,
+                        Some(node_id),
+                    )
+                {
+                    warn!(old = %old_rel_path, new = %new_rel_path, error = %err, "failed to rename remote placeholder");
+                }
+            }
+            RemoteChangeEvent::SoftDeleted {
+                node_id,
+                rel_path,
+                is_dir,
+            }
+            | RemoteChangeEvent::HardDeleted {
+                node_id,
+                rel_path,
+                is_dir,
+            } => {
+                if !rel_path.is_empty()
+                    && let Err(err) = handle.remove_remote_placeholder_if_matches(
+                        &rel_path,
+                        is_dir,
+                        Some(node_id),
+                    )
+                {
+                    warn!(path = %rel_path, error = %err, "failed to remove remote placeholder");
+                }
+            }
+        }
+    }
+
+    // Wake overlapping Bidirectional LocalSync pairs after releasing `cf_slot` read lock.
+    notify_local_sync_paths(Some(local_sync_slot), &changed_paths);
 }
 
 pub fn ensure_computers_sync_root(db: &Database, label: &str) -> Result<(NodeId, String)> {
+    ensure_computers_sync_root_with_cf(db, label, None)
+}
+
+pub fn ensure_computers_sync_root_with_cf(
+    db: &Database,
+    label: &str,
+    cf_slot: Option<&CfSlot>,
+) -> Result<(NodeId, String)> {
     let device_name = db
         .load_local_config()?
         .map(|c| c.device_name)
         .unwrap_or_else(default_device_name);
     let safe_label: String = label
         .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
-    let display = format!("/Computers/{device_name}/{}", safe_label.trim());
+    let trimmed = safe_label.trim().trim_matches('-');
+    let final_label = if trimmed.is_empty() { "Folder" } else { trimmed };
+    let display = format!("/Computers/{device_name}/{final_label}");
     let now_ms = unix_now_ms();
-    let node = crate::adapters::ensure_dir_path_with_ops(db, &display, now_ms)?;
+    let node = ensure_dir_path_with_ops_and_cf(db, &display, now_ms, cf_slot, false)?;
     Ok((node.node_id, display))
 }
 

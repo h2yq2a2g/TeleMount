@@ -25,9 +25,9 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::Connection;
 pub use tm_core::{Result, TmError};
 pub use types::{
-    AccountReplicaCounts, CatalogSnapshot, DedupMatch, LocalSyncEntry, OrphanPurgeResult,
-    PackAccounting, PackCompactionMove, PromotionReport, ROOT_NODE_ID, SNAPSHOT_PAYLOAD_VERSION,
-    SnapshotImportReport, SyncAppliedRecord, SyncOutboxEntry, VaultStats,
+    AccountReplicaCounts, BlobReplicaWithChannel, CatalogSnapshot, DedupMatch, LocalSyncEntry,
+    OrphanPurgeResult, PackAccounting, PackCompactionMove, PromotionReport, ROOT_NODE_ID,
+    SNAPSHOT_PAYLOAD_VERSION, SnapshotImportReport, SyncAppliedRecord, SyncOutboxEntry, VaultStats,
 };
 
 use crate::schema::{configure_connection, map_sql_err, run_migrations};
@@ -77,6 +77,14 @@ impl Database {
     pub fn wal_checkpoint(&self) -> Result<()> {
         let conn = self.lock()?;
         conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(map_sql_err)
+    }
+
+    /// Runs a WAL `TRUNCATE` checkpoint so all committed frames are flushed into the main DB file
+    /// and the `-wal` sidecar is truncated to 0 bytes (safe before copying/relocating `telemount.db`).
+    pub fn wal_checkpoint_truncate(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(map_sql_err)
     }
 

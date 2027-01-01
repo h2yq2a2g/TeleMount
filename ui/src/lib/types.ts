@@ -328,9 +328,11 @@ export interface TgAuthStatus {
 
 export interface ChannelSummary {
   channelId: number;
-  accessHash: number;
+  accessHash: string;
   title: string;
   isPrivate: boolean;
+  isMegagroup: boolean;
+  canPost: boolean;
   hasSnapshot: boolean;
 }
 

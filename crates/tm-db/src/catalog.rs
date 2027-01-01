@@ -283,6 +283,12 @@ impl Database {
         get_node_conn(&conn, node_id)
     }
 
+    /// Returns `true` if `node_id` exists and neither it nor any ancestor is in Trash.
+    pub fn is_node_active(&self, node_id: NodeId) -> Result<bool> {
+        let conn = self.lock()?;
+        is_active_subtree_conn(&conn, node_id)
+    }
+
     /// Resolves a slash- or backslash-delimited virtual path case-insensitively (Windows semantics).
     pub fn resolve_path(&self, path: &str) -> Result<Option<Node>> {
         let conn = self.lock()?;
@@ -883,13 +889,43 @@ impl Database {
 
     /// Searches active (or optionally trashed) nodes by case-insensitive substring match on `name`.
     pub fn search_nodes(&self, query: &str, include_trashed: bool, limit: usize) -> Result<Vec<Node>> {
+        self.search_nodes_inner(query, include_trashed, false, limit)
+    }
+
+    /// Searches active (or optionally trashed) file nodes ONLY (`is_dir = 0` filtered in SQL
+    /// before enforcing `limit`), so vaults with many folders never starve file search results.
+    pub fn search_file_nodes(
+        &self,
+        query: &str,
+        include_trashed: bool,
+        limit: usize,
+    ) -> Result<Vec<Node>> {
+        self.search_nodes_inner(query, include_trashed, true, limit)
+    }
+
+    fn search_nodes_inner(
+        &self,
+        query: &str,
+        include_trashed: bool,
+        files_only: bool,
+        limit: usize,
+    ) -> Result<Vec<Node>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let needle = query.trim().to_lowercase();
         let conn = self.lock()?;
-        let sql = if include_trashed {
-            format!("SELECT {NODE_COLS} FROM nodes WHERE parent_id IS NOT NULL ORDER BY updated_at DESC")
-        } else {
-            format!("SELECT {NODE_COLS} FROM nodes WHERE parent_id IS NOT NULL AND deleted_at IS NULL ORDER BY updated_at DESC")
-        };
+        let mut clauses = vec!["parent_id IS NOT NULL"];
+        if !include_trashed {
+            clauses.push("deleted_at IS NULL");
+        }
+        if files_only {
+            clauses.push("is_dir = 0");
+        }
+        let sql = format!(
+            "SELECT {NODE_COLS} FROM nodes WHERE {} ORDER BY updated_at DESC",
+            clauses.join(" AND ")
+        );
         let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
         let mut rows = stmt.query([]).map_err(map_sql_err)?;
         let mut out = Vec::new();
@@ -1027,6 +1063,13 @@ impl Database {
             let pid = node
                 .parent_id
                 .ok_or_else(|| TmError::InvalidInput("file node must have a parent_id".into()))?;
+            let parent = get_node_conn(&tx, pid)?
+                .ok_or_else(|| TmError::NotFound(format!("parent directory {pid}")))?;
+            if !parent.is_dir {
+                return Err(TmError::InvalidInput(format!(
+                    "parent node {pid} is not a directory"
+                )));
+            }
             if node.deleted_at.is_none()
                 && let Some(other) = find_active_child_ci(&tx, pid, &node.name)?
                 && other.node_id != node.node_id

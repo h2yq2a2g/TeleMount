@@ -33,48 +33,53 @@ fn build_file_entry(db: &tm_db::Database, node: tm_core::Node) -> VaultFileEntry
 }
 
 #[tauri::command]
-pub fn search_vault_files(
+pub async fn search_vault_files(
     state: State<'_, Arc<AppState>>,
     query: String,
     limit: Option<usize>,
 ) -> IpcResult<Vec<VaultFileEntry>> {
-    let db = state
-        .open_or_get_db()
-        .map_err(to_ipc_err)?
-        .ok_or_else(|| to_ipc_err(TmError::Configuration("database not initialized".into())))?;
-    let nodes = db
-        .search_nodes(query.trim(), false, limit.unwrap_or(60))
-        .map_err(to_ipc_err)?;
-    Ok(nodes
-        .into_iter()
-        .filter(|n| !n.is_dir)
-        .map(|n| build_file_entry(&db, n))
-        .collect())
+    let state_arc = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || -> tm_core::Result<Vec<VaultFileEntry>> {
+        let db = state_arc
+            .open_or_get_db()?
+            .ok_or_else(|| TmError::Configuration("database not initialized".into()))?;
+        // Filter `is_dir = 0` in SQL before enforcing LIMIT so vaults with >= 60 folders never hide files.
+        let nodes = db.search_file_nodes(query.trim(), false, limit.unwrap_or(60))?;
+        Ok(nodes
+            .into_iter()
+            .map(|n| build_file_entry(&db, n))
+            .collect())
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("search_vault_files join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn resolve_node_by_local_path(
+pub async fn resolve_node_by_local_path(
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> IpcResult<Option<VaultFileEntry>> {
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let abs = PathBuf::from(path.trim());
-    let Some(rel) = tm_cfapi::normalize_sync_root_rel_path(&rt.sync_root, &abs) else {
-        return Ok(None);
-    };
-    let node = rt
-        .db
-        .resolve_path(&format!("/{rel}"))
-        .map_err(to_ipc_err)?;
-    Ok(node
-        .filter(|n| !n.is_dir)
-        .map(|n| build_file_entry(&rt.db, n)))
+    tokio::task::spawn_blocking(move || -> tm_core::Result<Option<VaultFileEntry>> {
+        let abs = PathBuf::from(path.trim());
+        let Some(rel) = tm_cfapi::normalize_sync_root_rel_path(&rt.sync_root, &abs) else {
+            return Ok(None);
+        };
+        let node = rt.db.resolve_path(&format!("/{rel}"))?;
+        Ok(node
+            .filter(|n| !n.is_dir)
+            .map(|n| build_file_entry(&rt.db, n)))
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("resolve_node_by_local_path join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn list_file_versions(
+pub async fn list_file_versions(
     state: State<'_, Arc<AppState>>,
     node_id: String,
 ) -> IpcResult<Vec<VersionEntry>> {
@@ -82,11 +87,14 @@ pub fn list_file_versions(
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    rt.engine.list_versions(nid).map_err(to_ipc_err)
+    tokio::task::spawn_blocking(move || rt.engine.list_versions(nid))
+        .await
+        .map_err(|e| to_ipc_err(TmError::Internal(format!("list_file_versions join: {e}"))))?
+        .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn restore_file_version(
+pub async fn restore_file_version(
     state: State<'_, Arc<AppState>>,
     node_id: String,
     version_id: String,
@@ -96,8 +104,13 @@ pub fn restore_file_version(
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let _ = rt.engine.restore_version(nid, vid).map_err(to_ipc_err)?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let _ = rt.engine.restore_version(nid, vid)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("restore_file_version join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
@@ -122,52 +135,75 @@ pub async fn save_version_copy(
 }
 
 #[tauri::command]
-pub fn list_trash(
+pub async fn list_trash(
     state: State<'_, Arc<AppState>>,
     query: Option<String>,
 ) -> IpcResult<Vec<TrashEntry>> {
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let q = query.unwrap_or_default().trim().to_ascii_lowercase();
-    let entries = rt.engine.list_trash().map_err(to_ipc_err)?;
-    if q.is_empty() {
-        return Ok(entries);
-    }
-    Ok(entries
-        .into_iter()
-        .filter(|e| {
-            e.name.to_ascii_lowercase().contains(&q)
-                || e.orig_parent_path.to_ascii_lowercase().contains(&q)
-        })
-        .collect())
+    tokio::task::spawn_blocking(move || -> tm_core::Result<Vec<TrashEntry>> {
+        let q = query.unwrap_or_default().trim().to_lowercase();
+        let entries = rt.engine.list_trash()?;
+        if q.is_empty() {
+            return Ok(entries);
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|e| {
+                e.name.to_lowercase().contains(&q)
+                    || e.orig_parent_path.to_lowercase().contains(&q)
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("list_trash join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn restore_trash_item(state: State<'_, Arc<AppState>>, node_id: String) -> IpcResult<()> {
+pub async fn restore_trash_item(
+    state: State<'_, Arc<AppState>>,
+    node_id: String,
+) -> IpcResult<()> {
     let nid: NodeId = parse_ipc_id(&node_id, "node_id")?;
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let _ = rt.engine.restore_from_trash(nid).map_err(to_ipc_err)?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let _ = rt.engine.restore_from_trash(nid)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("restore_trash_item join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn delete_trash_item(state: State<'_, Arc<AppState>>, node_id: String) -> IpcResult<()> {
+pub async fn delete_trash_item(
+    state: State<'_, Arc<AppState>>,
+    node_id: String,
+) -> IpcResult<()> {
     let nid: NodeId = parse_ipc_id(&node_id, "node_id")?;
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let _ = rt.engine.hard_delete(nid).map_err(to_ipc_err)?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let _ = rt.engine.hard_delete(nid)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| to_ipc_err(TmError::Internal(format!("delete_trash_item join: {e}"))))?
+    .map_err(to_ipc_err)
 }
 
 #[tauri::command]
-pub fn empty_trash(state: State<'_, Arc<AppState>>) -> IpcResult<u64> {
+pub async fn empty_trash(state: State<'_, Arc<AppState>>) -> IpcResult<u64> {
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let res = rt.engine.empty_trash().map_err(to_ipc_err)?;
-    Ok(res.removed_items)
+    tokio::task::spawn_blocking(move || Ok(rt.engine.empty_trash()?.removed_items))
+        .await
+        .map_err(|e| to_ipc_err(TmError::Internal(format!("empty_trash join: {e}"))))?
+        .map_err(to_ipc_err)
 }

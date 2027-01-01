@@ -25,6 +25,7 @@
     lang,
     theme,
     updateInfo,
+    syncPaused,
     onLangChange,
     onThemeChange,
     onUpdateInfo,
@@ -34,6 +35,7 @@
     lang: Language;
     theme: ThemeMode;
     updateInfo: UpdateInfo | null;
+    syncPaused?: boolean;
     onLangChange: (lang: Language) => void;
     onThemeChange: (mode: ThemeMode) => void;
     onUpdateInfo: (info: UpdateInfo) => void;
@@ -64,10 +66,69 @@
   let dataDirCheckId = 0;
   let syncRootTimer: number | null = null;
   let dataDirTimer: number | null = null;
+  let lastPreviewLang: Language | null = null;
+
+  function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+
+  function sanitizeDraftForSave(raw: AppSettings): AppSettings {
+    const copy = structuredClone(raw);
+    const cacheGib = clampInt(copy.cacheLimitBytes / GIB, 1, 2048, 10);
+    copy.cacheLimitBytes = cacheGib * GIB;
+    copy.upLimitKbps = clampInt(copy.upLimitKbps, 0, 10_000_000, 0);
+    copy.downLimitKbps = clampInt(copy.downLimitKbps, 0, 10_000_000, 0);
+    copy.uploadThreads = clampInt(copy.uploadThreads, 1, 16, 4);
+    copy.vault.smallFileThresholdBytes =
+      clampInt(copy.vault.smallFileThresholdBytes / MIB, 1, 512, 32) * MIB;
+    copy.vault.packTargetBytes =
+      clampInt(copy.vault.packTargetBytes / MIB, 16, 1900, 512) * MIB;
+    copy.vault.packIdleSecs = clampInt(copy.vault.packIdleSecs, 1, 300, 15);
+    copy.vault.largePartSizeBytes =
+      clampInt(copy.vault.largePartSizeBytes / MIB, 64, 1900, 1024) * MIB;
+    const ratioPct = clampInt(copy.vault.compactDeadRatio * 100, 10, 90, 40);
+    copy.vault.compactDeadRatio = ratioPct / 100;
+    copy.vault.readAheadBytes = clampInt(copy.vault.readAheadBytes / MIB, 1, 16, 4) * MIB;
+    copy.vault.maxVersions = clampInt(copy.vault.maxVersions, 1, 100, 10);
+    copy.vault.versionRetentionDays = clampInt(copy.vault.versionRetentionDays, 1, 3650, 30);
+    copy.vault.trashRetentionDays = clampInt(copy.vault.trashRetentionDays, 1, 365, 30);
+    copy.vault.snapshotKeepCount = clampInt(copy.vault.snapshotKeepCount, 1, 50, 5);
+    copy.multiDeviceSyncIntervalSecs = clampInt(copy.multiDeviceSyncIntervalSecs, 10, 3600, 30);
+    return copy;
+  }
 
   const dirty = $derived.by(() => {
     if (!original || !draft) return false;
     return JSON.stringify(original) !== JSON.stringify(draft);
+  });
+
+  // Keep SettingsTab in sync when the user toggles language in the sidebar while on Settings.
+  $effect(() => {
+    const currentLang = lang;
+    if (!original || !draft) return;
+    if (lastPreviewLang === currentLang) {
+      lastPreviewLang = null;
+      return;
+    }
+    if (original.language !== currentLang) {
+      const hadUnsavedLangEdit = draft.language !== original.language;
+      original.language = currentLang;
+      if (!hadUnsavedLangEdit) {
+        draft.language = currentLang;
+      }
+    }
+  });
+
+  // Keep live tray/overview pause changes synchronized so Save never reverts syncPaused.
+  $effect(() => {
+    const livePaused = syncPaused;
+    if (livePaused === undefined || !original || !draft) return;
+    if (original.syncPaused !== livePaused) {
+      original.syncPaused = livePaused;
+      draft.syncPaused = livePaused;
+    }
   });
 
   $effect(() => {
@@ -83,6 +144,10 @@
     dataDirCheckId += 1;
     if (syncRootTimer !== null) window.clearTimeout(syncRootTimer);
     if (dataDirTimer !== null) window.clearTimeout(dataDirTimer);
+    // Revert any unsaved language dropdown preview when leaving SettingsTab.
+    if (original && draft && draft.language !== original.language) {
+      onLangChange(original.language);
+    }
   });
 
   function syncProxyFieldsFromUrl(url: string | null) {
@@ -223,13 +288,18 @@
   async function handleSave() {
     if (!draft) return;
     applyProxyDraft();
+    const sanitized = sanitizeDraftForSave(draft);
+    draft = structuredClone(sanitized);
     saving = true;
     try {
-      const saved = await saveSettings(draft);
+      const saved = await saveSettings(sanitized);
       original = structuredClone(saved);
       draft = structuredClone(saved);
       syncProxyFieldsFromUrl(saved.proxyUrl);
-      if (saved.language !== lang) onLangChange(saved.language);
+      if (saved.language !== lang) {
+        lastPreviewLang = saved.language;
+        onLangChange(saved.language);
+      }
       pushToast(t.settings.savedToast, 'success');
       await onSettingsSaved();
     } catch (err) {
@@ -245,7 +315,10 @@
     draft = structuredClone(original);
     syncProxyFieldsFromUrl(original.proxyUrl);
     proxyCheck = null;
-    if (prevLang !== lang) onLangChange(prevLang);
+    if (prevLang !== lang) {
+      lastPreviewLang = prevLang;
+      onLangChange(prevLang);
+    }
     void Promise.all([
       runSyncRootValidation(original.syncRoot),
       runDataDirValidation(original.dataDir),
@@ -369,6 +442,7 @@
             onchange={(e) => {
               const next = e.currentTarget.value as Language;
               if (draft) draft.language = next;
+              lastPreviewLang = next;
               onLangChange(next);
             }}
           >

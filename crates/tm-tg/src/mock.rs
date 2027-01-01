@@ -229,6 +229,7 @@ impl TgTransport for MockTransport {
                 is_broadcast: true,
                 is_megagroup: false,
                 is_creator: true,
+                can_post: true,
             };
             g.channels.insert(
                 id,
@@ -564,6 +565,35 @@ impl TgTransport for MockTransport {
             }
 
             Ok(result)
+        })
+    }
+
+    fn probe_channel_has_snapshot<'a>(
+        &'a self,
+        channel: ChannelRef,
+        prefix: &'a str,
+        suffix: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            self.ensure_authorized()?;
+            let g = self
+                .hub
+                .inner
+                .lock()
+                .map_err(|_| TmError::Internal("mock hub poisoned".into()))?;
+            let ch = g
+                .channels
+                .get(&channel.channel_id)
+                .ok_or_else(|| TmError::NotFound(format!("channel {}", channel.channel_id)))?;
+            if ch.info.access_hash != channel.access_hash {
+                return Err(TmError::PermissionDenied("channel access_hash mismatch".into()));
+            }
+            let found = ch.messages.values().any(|m| {
+                let d = &m.doc;
+                (d.file_name.starts_with(prefix) || d.caption.starts_with(prefix))
+                    && d.file_name.ends_with(suffix)
+            });
+            Ok(found)
         })
     }
 

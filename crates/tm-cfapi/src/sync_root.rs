@@ -3,23 +3,35 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tm_core::{
     DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_CFAPI_DEBOUNCE_MS, DEFAULT_RAM_READ_BUFFER_BYTES,
-    IgnoreMatcher, NodeId, Result, TmError,
+    DEFAULT_READ_AHEAD_BYTES, IgnoreMatcher, NodeId, Result, TmError,
 };
 use tokio::runtime::Handle;
 
-use crate::echo::{DEFAULT_ECHO_GRACE, EchoSuppressor};
+use crate::echo::{DEFAULT_ECHO_GRACE, EchoGuard, EchoSuppressor};
+pub use crate::lru::physical_size_on_disk;
 use crate::lru::SpaceManager;
 use crate::port::{CfBackendPort, RemoteNodeEntry};
-use crate::readahead::{CancelToken, DEFAULT_PREFETCH_BYTES, ReadAheadCache};
+use crate::readahead::{CancelToken, ReadAheadCache};
 use crate::watcher::SyncRootWatcher;
 
 /// Stable TeleMount Cloud Filter provider GUID bytes (`{51A2C9D0-4E8B-47B3-9F6A-2D1E0C8B7A02}`).
 pub const TELEMOUNT_PROVIDER_ID: [u8; 16] = [
     0xD0, 0xC9, 0xA2, 0x51, 0x8B, 0x4E, 0xB3, 0x47, 0x9F, 0x6A, 0x2D, 0x1E, 0x0C, 0x8B, 0x7A, 0x02,
 ];
+
+/// A non-`InSync` local file or directory discovered on disk inside the Sync Root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyLocalEntry {
+    /// Slash-normalized relative path from the Sync Root.
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
 
 /// Configuration for registering and connecting a TeleMount Cloud Filter Sync Root.
 #[derive(Debug, Clone)]
@@ -29,6 +41,9 @@ pub struct SyncRootConfig {
     pub provider_version: String,
     pub provider_id: [u8; 16],
     pub cache_limit_bytes: u64,
+    /// Sequential read-ahead window configured in Settings (default: 4 MiB).
+    pub read_ahead_bytes: usize,
+    /// Legacy alias for `read_ahead_bytes` (kept for backwards compatibility).
     pub prefetch_bytes: u64,
     pub ram_cache_bytes: usize,
     pub debounce_ms: u64,
@@ -43,9 +58,32 @@ impl SyncRootConfig {
             provider_version: env!("CARGO_PKG_VERSION").to_string(),
             provider_id: TELEMOUNT_PROVIDER_ID,
             cache_limit_bytes: DEFAULT_CACHE_LIMIT_BYTES,
-            prefetch_bytes: DEFAULT_PREFETCH_BYTES,
+            read_ahead_bytes: DEFAULT_READ_AHEAD_BYTES,
+            prefetch_bytes: DEFAULT_READ_AHEAD_BYTES as u64,
             ram_cache_bytes: DEFAULT_RAM_READ_BUFFER_BYTES,
             debounce_ms: DEFAULT_CFAPI_DEBOUNCE_MS,
+        }
+    }
+
+    /// Sets the initial local LRU disk cache limit in bytes.
+    pub fn with_cache_limit_bytes(mut self, bytes: u64) -> Self {
+        self.cache_limit_bytes = bytes;
+        self
+    }
+
+    /// Sets the initial sequential read-ahead prefetch window in bytes.
+    pub fn with_read_ahead_bytes(mut self, bytes: usize) -> Self {
+        self.read_ahead_bytes = bytes;
+        self.prefetch_bytes = bytes as u64;
+        self
+    }
+
+    /// Resolves the effective prefetch byte window honoring `read_ahead_bytes` first.
+    pub(crate) fn effective_read_ahead_bytes(&self) -> usize {
+        if self.read_ahead_bytes != DEFAULT_READ_AHEAD_BYTES {
+            self.read_ahead_bytes
+        } else {
+            self.prefetch_bytes as usize
         }
     }
 }
@@ -92,13 +130,13 @@ pub(crate) fn is_full_dir_pattern(pattern: &str) -> bool {
     pattern.is_empty() || pattern == "*" || pattern == "*.*"
 }
 
-/// Simple wildcard matcher for `FETCH_PLACEHOLDERS` patterns (`*`, `?`, case-insensitive).
+/// Simple wildcard matcher for `FETCH_PLACEHOLDERS` patterns (`*`, `?`, Unicode case-insensitive).
 pub(crate) fn matches_cf_pattern(pattern: &str, name: &str) -> bool {
     if is_full_dir_pattern(pattern) {
         return true;
     }
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let n: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
     let (mut pi, mut ni) = (0usize, 0usize);
     let (mut star, mut match_ni) = (None::<usize>, 0usize);
     while ni < n.len() {
@@ -132,13 +170,15 @@ pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
         CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED, CF_HYDRATION_POLICY_PARTIAL,
         CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE, CF_INSYNC_POLICY_TRACK_ALL,
         CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
-        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
-        CF_REGISTER_FLAG_UPDATE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CfRegisterSyncRoot,
+        CF_POPULATION_POLICY_MODIFIER_NONE,
+        CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
+        CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE, CF_SYNC_POLICIES,
+        CF_SYNC_REGISTRATION, CfRegisterSyncRoot,
     };
     use windows::core::PCWSTR;
 
     crate::drives::validate_ntfs_path(&config.sync_root)?;
-    std::fs::create_dir_all(&config.sync_root)?;
+    std::fs::create_dir_all(to_extended_win32_path(&config.sync_root))?;
 
     let root_w = to_wide_null(&config.sync_root.to_string_lossy());
     let name_w = to_wide_null(&config.provider_name);
@@ -177,7 +217,9 @@ pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
             PCWSTR::from_raw(root_w.as_ptr()),
             &registration,
             &policies,
-            CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
+            CF_REGISTER_FLAG_UPDATE
+                | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+                | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
         )
     }
     .map_err(|e| {
@@ -185,15 +227,28 @@ pub fn register_sync_root(config: &SyncRootConfig) -> Result<()> {
             "CfRegisterSyncRoot('{}') failed: {e}",
             config.sync_root.display()
         ))
-    })
+    })?;
+
+    let srm_id =
+        crate::sidebar::sync_root_manager_provider_id(&config.provider_name, config.provider_id);
+    if let Err(err) = crate::sidebar::register_sync_root_manager(
+        &srm_id,
+        &config.provider_name,
+        &config.sync_root,
+        None,
+    ) {
+        tracing::warn!(error = %err, "SyncRootManager HKCU registration skipped");
+    }
+    Ok(())
 }
 
-/// Unregisters a previously registered Cloud Filter Sync Root.
+/// Unregisters a previously registered Cloud Filter Sync Root and cleans up its `SyncRootManager` entry.
 #[cfg(windows)]
 pub fn unregister_sync_root(sync_root: &Path) -> Result<()> {
     use windows::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
     use windows::core::PCWSTR;
 
+    let _ = crate::sidebar::unregister_sync_root_manager(crate::sidebar::TELEMOUNT_SYNC_ROOT_ID);
     let root_w = to_wide_null(&sync_root.to_string_lossy());
     unsafe { CfUnregisterSyncRoot(PCWSTR::from_raw(root_w.as_ptr())) }.map_err(|e| {
         TmError::SyncRoot(format!(
@@ -220,7 +275,9 @@ pub struct SyncRootHandle {
     sync_root: PathBuf,
     read_cache: Arc<ReadAheadCache>,
     echo: Arc<EchoSuppressor>,
+    ignore: Arc<IgnoreMatcher>,
     space_manager: Arc<SpaceManager>,
+    rt: Handle,
     watcher: Option<SyncRootWatcher>,
     #[cfg(windows)]
     connection_key: Option<windows::Win32::Storage::CloudFilters::CF_CONNECTION_KEY>,
@@ -243,22 +300,25 @@ impl SyncRootHandle {
         use windows::Win32::Storage::CloudFilters::{
             CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
             CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
-            CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,
-            CF_CALLBACK_TYPE_NOTIFY_DELETE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
-            CF_CALLBACK_TYPE_NOTIFY_RENAME, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
+            CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+            CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_DELETE,
+            CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_RENAME,
+            CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
             CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CfConnectSyncRoot,
         };
         use windows::core::PCWSTR;
 
         crate::drives::validate_ntfs_path(&config.sync_root)?;
-        std::fs::create_dir_all(&config.sync_root)?;
+        std::fs::create_dir_all(to_extended_win32_path(&config.sync_root))?;
 
         let echo = Arc::new(EchoSuppressor::new());
         let ignore = Arc::new(IgnoreMatcher::default_trash());
+        let effective_read_ahead = config.effective_read_ahead_bytes();
+        let effective_ram_cache = config.ram_cache_bytes.max(effective_read_ahead);
         let read_cache = Arc::new(ReadAheadCache::with_limits(
             Arc::clone(&backend),
-            config.ram_cache_bytes,
-            config.prefetch_bytes,
+            effective_ram_cache,
+            effective_read_ahead as u64,
         ));
         let space_manager = Arc::new(SpaceManager::new(
             config.sync_root.clone(),
@@ -307,6 +367,10 @@ impl SyncRootHandle {
                 Callback: Some(cf_cb_notify_file_close_completion),
             },
             CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+                Callback: Some(cf_cb_notify_dehydrate),
+            },
+            CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,
                 Callback: Some(cf_cb_notify_dehydrate_completion),
             },
@@ -337,13 +401,16 @@ impl SyncRootHandle {
             }
         };
 
-        let watcher = match SyncRootWatcher::start(
+        let watcher = match SyncRootWatcher::start_with_pin_context(
             config.sync_root.clone(),
             Some(config.debounce_ms),
-            ignore,
+            Arc::clone(&ignore),
             Arc::clone(&echo),
             backend,
-            rt,
+            rt.clone(),
+            None,
+            pin_states,
+            Some(Arc::clone(&read_cache)),
         ) {
             Ok(w) => w,
             Err(err) => {
@@ -366,7 +433,9 @@ impl SyncRootHandle {
             sync_root: config.sync_root.clone(),
             read_cache,
             echo,
+            ignore,
             space_manager,
+            rt,
             watcher: Some(watcher),
             connection_key: Some(connection_key),
             ctx_ptr,
@@ -404,7 +473,65 @@ impl SyncRootHandle {
         &self.space_manager
     }
 
+    /// Dynamically updates the read-ahead prefetch window (takes effect immediately).
+    pub fn set_read_ahead_bytes(&self, bytes: usize) {
+        self.read_cache.set_read_ahead_bytes(bytes);
+    }
+
+    /// Returns the active read-ahead prefetch window in bytes.
+    pub fn read_ahead_bytes(&self) -> usize {
+        self.read_cache.prefetch_bytes() as usize
+    }
+
+    /// Dynamically updates the local disk cache limit in bytes.
+    pub fn set_cache_limit_bytes(&self, limit_bytes: u64) {
+        self.space_manager.set_cache_limit_bytes(limit_bytes);
+    }
+
+    /// Bounded walk of the Sync Root returning non-ignored, non-echo-suppressed files and
+    /// directories on disk that are NOT `InSync` placeholders (dirs shallowest-first, then files).
+    pub fn scan_dirty_local_entries(&self) -> Vec<DirtyLocalEntry> {
+        scan_dirty_local_entries_at(
+            &self.sync_root,
+            &self.ignore,
+            &self.echo,
+            crate::watcher::MAX_RESCAN_ENTRIES,
+        )
+    }
+
+    fn suppress_and_create_parent_dirs(&self, abs: &Path) -> Result<Vec<EchoGuard>> {
+        let Some(parent) = abs.parent() else {
+            return Ok(Vec::new());
+        };
+        let mut to_suppress = Vec::new();
+        let mut cur = parent.to_path_buf();
+        while let Some(rel) = crate::watcher::normalize_sync_root_rel_path(&self.sync_root, &cur) {
+            let existed = to_extended_win32_path(&cur).exists();
+            to_suppress.push(rel);
+            if existed {
+                break;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+        let mut guards = Vec::with_capacity(to_suppress.len());
+        for rel in to_suppress {
+            guards.push(self.echo.suppress(&rel, DEFAULT_ECHO_GRACE));
+        }
+        std::fs::create_dir_all(to_extended_win32_path(parent))?;
+        Ok(guards)
+    }
+
     /// Creates, converts, or updates a placeholder from remote catalog metadata (echo-suppressed).
+    ///
+    /// - Never truncates or overwrites existing local files that are not `CF_PLACEHOLDER_STATE_IN_SYNC`.
+    /// - Passes `CF_UPDATE_FLAG_VERIFY_IN_SYNC` on updates to close TOCTOU races with concurrent edits.
+    /// - When `dehydrate_if_synced == true`:
+    ///   - Unpinned `IN_SYNC` files are updated+dehydrated under an exclusive oplock (failing with an
+    ///     error rather than marking stale bytes `IN_SYNC` if locked).
+    ///   - Pinned `IN_SYNC` files are temporarily unpinned, updated+dehydrated, re-pinned, and
+    ///     scheduled for background re-hydration (`hydrate_placeholder_at`).
     #[cfg(windows)]
     pub fn upsert_remote_placeholder(
         &self,
@@ -413,12 +540,16 @@ impl SyncRootHandle {
         dehydrate_if_synced: bool,
     ) -> Result<()> {
         use crate::identity::{PlaceholderIdentity, filetime_from_unix_ms};
+        use windows::Win32::Foundation::ERROR_CLOUD_FILE_NOT_IN_SYNC;
         use windows::Win32::Storage::CloudFilters::{
-            CF_CONVERT_FLAG_DEHYDRATE, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_FS_METADATA,
+            CF_CONVERT_FLAG_MARK_IN_SYNC, CF_FS_METADATA, CF_PIN_STATE_PINNED,
+            CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
             CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-            CF_PLACEHOLDER_STATE_IN_SYNC, CF_PLACEHOLDER_STATE_PLACEHOLDER,
-            CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_MARK_IN_SYNC, CfConvertToPlaceholder,
-            CfCreatePlaceholders, CfGetPlaceholderStateFromAttributeTag, CfUpdatePlaceholder,
+            CF_PLACEHOLDER_STATE_IN_SYNC, CF_PLACEHOLDER_STATE_PLACEHOLDER, CF_SET_PIN_FLAG_NONE,
+            CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+            CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_VERIFY_IN_SYNC, CfConvertToPlaceholder,
+            CfCreatePlaceholders, CfGetPlaceholderStateFromAttributeTag, CfSetPinState,
+            CfUpdatePlaceholder,
         };
         use windows::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_PINNED,
@@ -426,11 +557,8 @@ impl SyncRootHandle {
         };
         use windows::core::PCWSTR;
 
-        let _guard = if entry.is_dir {
-            self.echo.suppress_dir(rel_path, DEFAULT_ECHO_GRACE)
-        } else {
-            self.echo.suppress(rel_path, DEFAULT_ECHO_GRACE)
-        };
+        // Suppress only the exact path (never descendants) so sibling/child local edits are not dropped.
+        let _guard = self.echo.suppress(rel_path, DEFAULT_ECHO_GRACE);
         self.read_cache.invalidate_node(entry.node_id);
 
         let abs = safe_join_rel_path(&self.sync_root, rel_path)?;
@@ -442,7 +570,7 @@ impl SyncRootHandle {
             .ok_or_else(|| TmError::InvalidPath(format!("missing filename for '{rel_path}'")))?
             .to_string_lossy()
             .into_owned();
-        std::fs::create_dir_all(parent)?;
+        let _parent_guards = self.suppress_and_create_parent_dirs(&abs)?;
 
         let id_bytes = PlaceholderIdentity::new(entry.node_id, entry.is_dir).encode();
         let fs_meta = CF_FS_METADATA {
@@ -460,15 +588,22 @@ impl SyncRootHandle {
             FileSize: if entry.is_dir { 0 } else { entry.size as i64 },
         };
 
-        if !abs.exists() {
-            let parent_w = to_wide_null(&parent.to_string_lossy());
+        let abs_ext = to_extended_win32_path(&abs);
+        if std::fs::symlink_metadata(&abs_ext).is_err() {
+            let parent_w = to_wide_win32_path(parent);
             let name_w = to_wide_null(&file_name);
+            let create_flags = if entry.is_dir {
+                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+                    | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION
+            } else {
+                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+            };
             let mut info = [CF_PLACEHOLDER_CREATE_INFO {
                 RelativeFileName: PCWSTR::from_raw(name_w.as_ptr()),
                 FsMetadata: fs_meta,
                 FileIdentity: id_bytes.as_ptr().cast(),
                 FileIdentityLength: id_bytes.len() as u32,
-                Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+                Flags: create_flags,
                 Result: windows::Win32::Foundation::S_OK,
                 CreateUsn: 0,
             }];
@@ -490,12 +625,72 @@ impl SyncRootHandle {
             return Ok(());
         }
 
-        if dehydrate_if_synced && !entry.is_dir {
-            // Dehydration requires an exclusive oplock handle and !PINNED (plus IN_SYNC if already placeholder).
+        if entry.is_dir {
+            let handle = open_no_recall_with_write_dac(&abs)?;
+            if (handle.attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+                tracing::warn!(
+                    rel_path = %rel_path,
+                    "skipping remote directory upsert: local path is an existing file"
+                );
+                return Ok(());
+            }
+            let state = unsafe {
+                CfGetPlaceholderStateFromAttributeTag(handle.attrs, handle.reparse_tag)
+            };
+            let res = if state.contains(CF_PLACEHOLDER_STATE_PLACEHOLDER) {
+                if !state.contains(CF_PLACEHOLDER_STATE_IN_SYNC) {
+                    return Ok(());
+                }
+                unsafe {
+                    CfUpdatePlaceholder(
+                        handle.handle,
+                        Some(&fs_meta),
+                        Some(id_bytes.as_ptr().cast()),
+                        id_bytes.len() as u32,
+                        None,
+                        CF_UPDATE_FLAG_MARK_IN_SYNC
+                            | CF_UPDATE_FLAG_VERIFY_IN_SYNC
+                            | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                        None,
+                        None,
+                    )
+                }
+            } else {
+                unsafe {
+                    CfConvertToPlaceholder(
+                        handle.handle,
+                        Some(id_bytes.as_ptr().cast()),
+                        id_bytes.len() as u32,
+                        CF_CONVERT_FLAG_MARK_IN_SYNC,
+                        None,
+                        None,
+                    )
+                }
+            };
+            drop(handle);
+            return match res {
+                Ok(()) => Ok(()),
+                Err(e) if ((e.code().0 as u32) & 0xFFFF) == ERROR_CLOUD_FILE_NOT_IN_SYNC.0 => {
+                    tracing::debug!(rel_path = %rel_path, "directory changed concurrently; skipping update");
+                    Ok(())
+                }
+                Err(e) => Err(TmError::SyncRoot(format!(
+                    "upsert directory placeholder '{rel_path}' failed: {e}"
+                ))),
+            };
+        }
+
+        // Existing FILE path.
+        if dehydrate_if_synced {
+            // Dehydration requires an exclusive oplock handle; never mark stale bytes IN_SYNC if locked.
             let oplock = match open_exclusive_oplock_with_attrs(&abs, true, true) {
                 Ok(h) => h,
                 Err(OpenOplockError::Missing) => return Ok(()),
                 Err(OpenOplockError::Locked) => {
+                    tracing::warn!(
+                        rel_path = %rel_path,
+                        "exclusive oplock unavailable for dehydrating remote update; skipping to avoid stale IN_SYNC bytes"
+                    );
                     return Err(TmError::SyncRoot(format!(
                         "exclusive oplock unavailable for dehydrating '{rel_path}'"
                     )));
@@ -505,80 +700,163 @@ impl SyncRootHandle {
             let state = unsafe {
                 CfGetPlaceholderStateFromAttributeTag(oplock.attrs(), oplock.reparse_tag())
             };
+            // NEVER truncate or overwrite local files that are not IN_SYNC!
+            if !state.contains(CF_PLACEHOLDER_STATE_IN_SYNC) {
+                tracing::info!(
+                    rel_path = %rel_path,
+                    "skipping remote update+dehydrate for local non-IN_SYNC file to preserve local edits"
+                );
+                return Ok(());
+            }
             let pinned = (oplock.attrs() & FILE_ATTRIBUTE_PINNED.0) != 0;
-            let is_placeholder = state.contains(CF_PLACEHOLDER_STATE_PLACEHOLDER);
-            let can_dehydrate =
-                !pinned && (!is_placeholder || state.contains(CF_PLACEHOLDER_STATE_IN_SYNC));
-            let res = if is_placeholder {
-                let mut flags = CF_UPDATE_FLAG_MARK_IN_SYNC;
-                if can_dehydrate {
-                    flags |= CF_UPDATE_FLAG_DEHYDRATE;
-                }
-                unsafe {
+            let update_flags = CF_UPDATE_FLAG_DEHYDRATE
+                | CF_UPDATE_FLAG_MARK_IN_SYNC
+                | CF_UPDATE_FLAG_VERIFY_IN_SYNC;
+
+            if !pinned {
+                let res = unsafe {
                     CfUpdatePlaceholder(
                         oplock.win32_handle(),
                         Some(&fs_meta),
                         Some(id_bytes.as_ptr().cast()),
                         id_bytes.len() as u32,
                         None,
-                        flags,
+                        update_flags,
                         None,
                         None,
                     )
-                }
-            } else {
-                let mut flags = CF_CONVERT_FLAG_MARK_IN_SYNC;
-                if can_dehydrate {
-                    flags |= CF_CONVERT_FLAG_DEHYDRATE;
-                }
-                unsafe {
-                    CfConvertToPlaceholder(
-                        oplock.win32_handle(),
-                        Some(id_bytes.as_ptr().cast()),
-                        id_bytes.len() as u32,
-                        flags,
-                        None,
-                        None,
-                    )
-                }
-            };
-            drop(oplock);
-            return res.map_err(|e| {
-                TmError::SyncRoot(format!("upsert placeholder '{rel_path}' failed: {e}"))
-            });
-        }
+                };
+                drop(oplock);
+                self.read_cache.invalidate_node(entry.node_id);
+                return match res {
+                    Ok(()) => Ok(()),
+                    Err(e)
+                        if ((e.code().0 as u32) & 0xFFFF) == ERROR_CLOUD_FILE_NOT_IN_SYNC.0 =>
+                    {
+                        tracing::info!(
+                            rel_path = %rel_path,
+                            "file became dirty concurrently; skipping remote update+dehydrate"
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(TmError::SyncRoot(format!(
+                        "upsert+dehydrate placeholder '{rel_path}' failed: {e}"
+                    ))),
+                };
+            }
 
-        let handle = open_no_recall_with_write_dac(&abs)?;
-        let state = unsafe {
-            CfGetPlaceholderStateFromAttributeTag(handle.attrs, handle.reparse_tag)
-        };
-        let res = if state.contains(CF_PLACEHOLDER_STATE_PLACEHOLDER) {
+            // Pinned file with remote update: temporarily unpin -> update+dehydrate -> re-pin -> background hydrate.
             unsafe {
+                CfSetPinState(
+                    oplock.win32_handle(),
+                    CF_PIN_STATE_UNSPECIFIED,
+                    CF_SET_PIN_FLAG_NONE,
+                    None,
+                )
+            }
+            .map_err(|e| {
+                TmError::SyncRoot(format!(
+                    "temporarily unpinning '{rel_path}' before remote update failed: {e}"
+                ))
+            })?;
+
+            let update_res = unsafe {
                 CfUpdatePlaceholder(
-                    handle.handle,
+                    oplock.win32_handle(),
                     Some(&fs_meta),
                     Some(id_bytes.as_ptr().cast()),
                     id_bytes.len() as u32,
                     None,
-                    CF_UPDATE_FLAG_MARK_IN_SYNC,
+                    update_flags,
                     None,
                     None,
                 )
-            }
-        } else {
-            unsafe {
-                CfConvertToPlaceholder(
-                    handle.handle,
-                    Some(id_bytes.as_ptr().cast()),
-                    id_bytes.len() as u32,
-                    CF_CONVERT_FLAG_MARK_IN_SYNC,
-                    None,
+            };
+
+            // Always restore PINNED state before releasing oplock.
+            if let Err(repin_err) = unsafe {
+                CfSetPinState(
+                    oplock.win32_handle(),
+                    CF_PIN_STATE_PINNED,
+                    CF_SET_PIN_FLAG_NONE,
                     None,
                 )
+            } {
+                tracing::warn!(rel_path = %rel_path, error = %repin_err, "failed to restore PINNED attribute after remote update");
             }
+            drop(oplock);
+            self.read_cache.invalidate_node(entry.node_id);
+
+            match update_res {
+                Ok(()) => {
+                    let sync_root = self.sync_root.clone();
+                    let rel_owned = rel_path.to_string();
+                    let echo = Arc::clone(&self.echo);
+                    self.rt.spawn_blocking(move || {
+                        let _g = echo.suppress(&rel_owned, DEFAULT_ECHO_GRACE);
+                        if let Err(err) = hydrate_placeholder_at(&sync_root, &rel_owned, 0, -1) {
+                            tracing::warn!(
+                                rel_path = %rel_owned,
+                                error = %err,
+                                "background re-hydration of pinned file after remote update failed"
+                            );
+                        }
+                    });
+                    return Ok(());
+                }
+                Err(e) if ((e.code().0 as u32) & 0xFFFF) == ERROR_CLOUD_FILE_NOT_IN_SYNC.0 => {
+                    tracing::info!(
+                        rel_path = %rel_path,
+                        "pinned file became dirty concurrently; skipping remote update"
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(TmError::SyncRoot(format!(
+                        "upsert+dehydrate pinned placeholder '{rel_path}' failed: {e}"
+                    )));
+                }
+            }
+        }
+
+        // `dehydrate_if_synced == false`: NEVER touch local files that are not already IN_SYNC!
+        let handle = open_no_recall_with_write_dac(&abs)?;
+        let state = unsafe {
+            CfGetPlaceholderStateFromAttributeTag(handle.attrs, handle.reparse_tag)
+        };
+        if !state.contains(CF_PLACEHOLDER_STATE_IN_SYNC) {
+            tracing::debug!(
+                rel_path = %rel_path,
+                "skipping remote placeholder upsert for non-IN_SYNC local file to preserve local edits"
+            );
+            return Ok(());
+        }
+        let res = unsafe {
+            CfUpdatePlaceholder(
+                handle.handle,
+                Some(&fs_meta),
+                Some(id_bytes.as_ptr().cast()),
+                id_bytes.len() as u32,
+                None,
+                CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_VERIFY_IN_SYNC,
+                None,
+                None,
+            )
         };
         drop(handle);
-        res.map_err(|e| TmError::SyncRoot(format!("upsert placeholder '{rel_path}' failed: {e}")))
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if ((e.code().0 as u32) & 0xFFFF) == ERROR_CLOUD_FILE_NOT_IN_SYNC.0 => {
+                tracing::debug!(
+                    rel_path = %rel_path,
+                    "file became dirty concurrently during reconcile; preserving local edits"
+                );
+                Ok(())
+            }
+            Err(e) => Err(TmError::SyncRoot(format!(
+                "upsert placeholder '{rel_path}' failed: {e}"
+            ))),
+        }
     }
 
     #[cfg(not(windows))]
@@ -594,45 +872,105 @@ impl SyncRootHandle {
     /// Reconciles local placeholders against the expected remote catalog (e.g. after `.tm2db`
     /// restore or activation), using echo suppression so watcher events do not bounce back.
     ///
-    /// Existing hydrated content is preserved (`dehydrate_if_synced = false`). Entries with broken
-    /// parent chains, cycles, or invalid path segments are skipped safely.
+    /// Existing local files that are not `CF_PLACEHOLDER_STATE_IN_SYNC` are skipped so unuploaded
+    /// local edits are never truncated or overwritten. Entries with broken parent chains, cycles,
+    /// or invalid path segments are skipped safely.
     pub fn reconcile_catalog_placeholders(&self, expected: &[RemoteNodeEntry]) -> Result<()> {
         let ordered = build_catalog_rel_paths(expected);
+        let mut first_err: Option<TmError> = None;
         for (rel_path, entry) in ordered {
-            let _guard = if entry.is_dir {
-                self.echo.suppress_dir(&rel_path, DEFAULT_ECHO_GRACE)
-            } else {
-                self.echo.suppress(&rel_path, DEFAULT_ECHO_GRACE)
-            };
-            self.upsert_remote_placeholder(&rel_path, entry, false)?;
+            if let Err(err) = self.upsert_remote_placeholder(&rel_path, entry, false) {
+                tracing::warn!(
+                    rel_path = %rel_path,
+                    error = %err,
+                    "reconcile_catalog_placeholders entry failed"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     /// Removes a local placeholder due to a remote deletion (echo-suppressed).
     pub fn remove_remote_placeholder(&self, rel_path: &str, is_dir: bool) -> Result<()> {
+        let _ = self.remove_remote_placeholder_if_matches(rel_path, is_dir, None)?;
+        Ok(())
+    }
+
+    /// Removes a local placeholder due to a remote deletion (echo-suppressed), clearing
+    /// `FILE_ATTRIBUTE_READONLY` recursively first.
+    ///
+    /// When `expected_node_id` is `Some(expected)`, verifies that the on-disk placeholder's
+    /// `PlaceholderIdentity.node_id` matches `expected` before unlinking so permanent deletion of a
+    /// trashed node can NEVER wipe a newer active file/folder created at the same path.
+    /// Returns `Ok(true)` if removed, or `Ok(false)` if absent or skipped due to `node_id` mismatch.
+    pub fn remove_remote_placeholder_if_matches(
+        &self,
+        rel_path: &str,
+        is_dir: bool,
+        expected_node_id: Option<NodeId>,
+    ) -> Result<bool> {
         let _guard = if is_dir {
             self.echo.suppress_dir(rel_path, DEFAULT_ECHO_GRACE)
         } else {
             self.echo.suppress(rel_path, DEFAULT_ECHO_GRACE)
         };
         let abs = safe_join_rel_path(&self.sync_root, rel_path)?;
-        if !abs.exists() {
-            return Ok(());
+        let abs_ext = to_extended_win32_path(&abs);
+        if std::fs::symlink_metadata(&abs_ext).is_err() {
+            return Ok(false);
         }
+        if let Some(expected) = expected_node_id {
+            #[cfg(windows)]
+            {
+                let actual = read_placeholder_identity(&abs);
+                if !placeholder_identity_matches(actual, expected) {
+                    tracing::info!(
+                        rel_path = %rel_path,
+                        expected = %expected,
+                        actual = ?actual.map(|id| id.node_id),
+                        "skipping remove_remote_placeholder: on-disk node_id does not match"
+                    );
+                    return Ok(false);
+                }
+            }
+            self.read_cache.invalidate_node(expected);
+        }
+        clear_readonly_recursive(&abs);
         if is_dir {
-            std::fs::remove_dir_all(&abs)?;
+            std::fs::remove_dir_all(&abs_ext)?;
         } else {
-            std::fs::remove_file(&abs)?;
+            std::fs::remove_file(&abs_ext)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Renames or moves a local placeholder due to a remote rename/move (echo-suppressed).
     pub fn rename_remote_placeholder(&self, old_rel: &str, new_rel: &str) -> Result<()> {
+        let _ = self.rename_remote_placeholder_if_matches(old_rel, new_rel, None)?;
+        Ok(())
+    }
+
+    /// Renames or moves a local placeholder due to a remote rename/move (echo-suppressed),
+    /// optionally verifying `PlaceholderIdentity.node_id == expected_node_id` before moving.
+    /// Returns `Ok(true)` if renamed, or `Ok(false)` if absent or skipped due to `node_id` mismatch.
+    pub fn rename_remote_placeholder_if_matches(
+        &self,
+        old_rel: &str,
+        new_rel: &str,
+        expected_node_id: Option<NodeId>,
+    ) -> Result<bool> {
         let old_abs = safe_join_rel_path(&self.sync_root, old_rel)?;
         let new_abs = safe_join_rel_path(&self.sync_root, new_rel)?;
-        let is_dir = old_abs.is_dir();
+        let old_ext = to_extended_win32_path(&old_abs);
+        let new_ext = to_extended_win32_path(&new_abs);
+        let is_dir = std::fs::symlink_metadata(&old_ext).is_ok_and(|m| m.is_dir());
         let _old_guard = if is_dir {
             self.echo.suppress_dir(old_rel, DEFAULT_ECHO_GRACE)
         } else {
@@ -643,17 +981,35 @@ impl SyncRootHandle {
         } else {
             self.echo.suppress(new_rel, DEFAULT_ECHO_GRACE)
         };
-        if !old_abs.exists() {
-            return Ok(());
+        if std::fs::symlink_metadata(&old_ext).is_err() {
+            return Ok(false);
         }
-        if let Some(parent) = new_abs.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(expected) = expected_node_id {
+            #[cfg(windows)]
+            {
+                let actual = read_placeholder_identity(&old_abs);
+                if !placeholder_identity_matches(actual, expected) {
+                    tracing::info!(
+                        old_rel = %old_rel,
+                        new_rel = %new_rel,
+                        expected = %expected,
+                        actual = ?actual.map(|id| id.node_id),
+                        "skipping rename_remote_placeholder: on-disk node_id does not match"
+                    );
+                    return Ok(false);
+                }
+            }
         }
-        std::fs::rename(&old_abs, &new_abs)?;
-        Ok(())
+        let _parent_guards = self.suppress_and_create_parent_dirs(&new_abs)?;
+        std::fs::rename(&old_ext, &new_ext)?;
+        Ok(true)
     }
 
     /// Marks an existing file/directory as an `InSync` placeholder (converting first if needed).
+    ///
+    /// Suppresses ONLY the exact path during the Win32 call with zero trailing grace (never
+    /// `suppress_dir`), so copied folders' children, quick renames, and rapid `Ctrl+S` edits
+    /// are never dropped.
     #[cfg(windows)]
     pub fn mark_in_sync(&self, rel_path: &str, node_id: NodeId, is_dir: bool) -> Result<()> {
         use crate::identity::PlaceholderIdentity;
@@ -663,11 +1019,7 @@ impl SyncRootHandle {
             CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState,
         };
 
-        let _guard = if is_dir {
-            self.echo.suppress_dir(rel_path, DEFAULT_ECHO_GRACE)
-        } else {
-            self.echo.suppress(rel_path, DEFAULT_ECHO_GRACE)
-        };
+        let _guard = self.echo.suppress(rel_path, Duration::ZERO);
         let abs = safe_join_rel_path(&self.sync_root, rel_path)?;
         let handle = open_no_recall_with_write_dac(&abs)?;
         let state = unsafe {
@@ -713,16 +1065,14 @@ impl SyncRootHandle {
 
         let _guard = self.echo.suppress(rel_path, DEFAULT_ECHO_GRACE);
         let abs = safe_join_rel_path(&self.sync_root, rel_path)?;
-        let (handle, _, _) = open_no_recall_with_attrs(&abs, false)?;
+        let handle = open_no_recall_for_pin_state(&abs)?;
         let state = if pinned {
             CF_PIN_STATE_PINNED
         } else {
             CF_PIN_STATE_UNPINNED
         };
-        let res = unsafe { CfSetPinState(handle, state, CF_SET_PIN_FLAG_NONE, None) };
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
-        }
+        let res = unsafe { CfSetPinState(handle.handle, state, CF_SET_PIN_FLAG_NONE, None) };
+        drop(handle);
         res.map_err(|e| TmError::SyncRoot(format!("CfSetPinState('{rel_path}') failed: {e}")))
     }
 
@@ -915,13 +1265,665 @@ pub fn hydrate_placeholder_at(
     Err(TmError::Configuration("CfApi requires Windows".into()))
 }
 
+/// Bounded walk of `sync_root` finding non-ignored, non-echo-suppressed files and directories on
+/// disk that are NOT `InSync` placeholders (directories shallowest-first, then files).
+///
+/// Safe to invoke from `spawn_blocking` without holding a `SyncRootHandle` lock.
+pub fn scan_dirty_local_entries_at(
+    sync_root: &Path,
+    ignore: &IgnoreMatcher,
+    echo: &EchoSuppressor,
+    max_entries: usize,
+) -> Vec<DirtyLocalEntry> {
+    let entries = crate::watcher::collect_subtree_entries_sync(sync_root, max_entries);
+    let mut out = Vec::new();
+    for (abs, is_dir) in entries {
+        let Some(rel_path) = crate::watcher::normalize_sync_root_rel_path(sync_root, &abs) else {
+            continue;
+        };
+        if ignore.is_ignored_str(&rel_path) || echo.is_suppressed(&rel_path) {
+            continue;
+        }
+        if crate::watcher::is_in_sync_placeholder(&abs) {
+            continue;
+        }
+        let abs_ext = to_extended_win32_path(&abs);
+        let Ok(meta) = std::fs::symlink_metadata(&abs_ext) else {
+            continue;
+        };
+        let mtime_ms = meta
+            .modified()
+            .map(crate::identity::unix_ms_from_system_time)
+            .unwrap_or(0);
+        out.push(DirtyLocalEntry {
+            rel_path,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            mtime_ms,
+        });
+    }
+    out.sort_by_key(|e| (
+        !e.is_dir,
+        e.rel_path.matches('/').count(),
+        e.rel_path.to_lowercase(),
+    ));
+    out
+}
+
+/// Applies the Windows `\\?\` (or `\\?\UNC\`) extended-length path prefix when `raw.len() >= 248`.
+pub(crate) fn to_extended_win32_path_str(raw: &str) -> String {
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || raw.len() < 248 {
+        return raw.to_string();
+    }
+    let back = raw.replace('/', "\\");
+    if let Some(unc) = back.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else if back.len() >= 2
+        && back.as_bytes()[0].is_ascii_alphabetic()
+        && back.as_bytes()[1] == b':'
+    {
+        format!(r"\\?\{back}")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Returns `path` with `\\?\` applied on Windows when path length >= 248 chars.
+pub(crate) fn to_extended_win32_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let ext = to_extended_win32_path_str(&raw);
+        if ext.len() == raw.len() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(ext)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Encodes `path` as a NUL-terminated UTF-16 buffer, applying `\\?\` when length >= 248 chars.
+#[cfg(windows)]
+pub(crate) fn to_wide_win32_path(path: &Path) -> Vec<u16> {
+    let ext = to_extended_win32_path(path);
+    to_wide_null(&ext.to_string_lossy())
+}
+
+/// Clears `FILE_ATTRIBUTE_READONLY` on `path` (and recursively on descendants if a non-symlink dir)
+/// so Windows `remove_file`/`remove_dir_all` can delete read-only entries such as `.git/objects/*`.
+pub(crate) fn clear_readonly_recursive(path: &Path) {
+    let ext = to_extended_win32_path(path);
+    let Ok(meta) = std::fs::symlink_metadata(&ext) else {
+        return;
+    };
+    clear_readonly_single(path);
+    if !meta.file_type().is_symlink() && meta.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let dir_ext = to_extended_win32_path(&dir);
+            let Ok(rd) = std::fs::read_dir(&dir_ext) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let child = dir.join(entry.file_name());
+                clear_readonly_single(&child);
+                if let Ok(ft) = entry.file_type()
+                    && !ft.is_symlink()
+                    && ft.is_dir()
+                {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_readonly_single(path: &Path) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+        INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = to_wide_win32_path(path);
+    let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(wide.as_ptr())) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+        let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+        let _ = unsafe {
+            SetFileAttributesW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(cleared),
+            )
+        };
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_single(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+/// Checks whether an on-disk placeholder identity matches `expected_node_id`.
+#[inline]
+pub(crate) fn placeholder_identity_matches(
+    actual: Option<crate::identity::PlaceholderIdentity>,
+    expected: NodeId,
+) -> bool {
+    actual.is_some_and(|id| id.node_id == expected)
+}
+
+/// Aligns an error/cancel `(offset, len)` range outward to 4 KiB boundaries, clamped to `file_size`,
+/// as required by `CfExecute(CF_OPERATION_TYPE_TRANSFER_DATA)`.
+pub(crate) const CF_TRANSFER_ALIGN_BYTES: u64 = 4096;
+
+pub(crate) fn align_cf_error_range(offset: u64, len: u64, file_size: u64) -> (u64, u64) {
+    if file_size == 0 || offset >= file_size {
+        return (0, 0);
+    }
+    let aligned_start = offset & !(CF_TRANSFER_ALIGN_BYTES - 1);
+    let req_end = if len == 0 {
+        offset.saturating_add(CF_TRANSFER_ALIGN_BYTES).min(file_size)
+    } else {
+        offset.saturating_add(len).min(file_size)
+    };
+    let aligned_end = req_end
+        .div_ceil(CF_TRANSFER_ALIGN_BYTES)
+        .saturating_mul(CF_TRANSFER_ALIGN_BYTES)
+        .min(file_size);
+    (aligned_start, aligned_end.saturating_sub(aligned_start))
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlaceholderPinInfo {
+    pub identity: Option<crate::identity::PlaceholderIdentity>,
+    pub is_dir: bool,
+    pub is_placeholder: bool,
+    pub in_sync: bool,
+    pub pinned: bool,
+    pub unpinned: bool,
+    pub recall_on_data_access: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn read_placeholder_pin_info(path: &Path) -> Option<PlaceholderPinInfo> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::CloudFilters::{
+        CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_INFO_BASIC, CF_PLACEHOLDER_STATE_IN_SYNC,
+        CF_PLACEHOLDER_STATE_PLACEHOLDER, CfGetPlaceholderInfo,
+        CfGetPlaceholderStateFromAttributeTag,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_TAG_INFO, FILE_ATTRIBUTE_UNPINNED,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = to_wide_win32_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+    }
+    .ok()?;
+
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let tag_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .is_ok();
+    if !tag_ok {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+
+    let state = unsafe {
+        CfGetPlaceholderStateFromAttributeTag(tag_info.FileAttributes, tag_info.ReparseTag)
+    };
+    let is_placeholder = state.contains(CF_PLACEHOLDER_STATE_PLACEHOLDER);
+    let mut identity = None;
+    if is_placeholder {
+        // Properly aligned buffer large enough for CF_PLACEHOLDER_BASIC_INFO + 256-byte identity.
+        let mut buf = [0u64; 48];
+        let buf_bytes = size_of_val(&buf) as u32;
+        let mut returned = 0u32;
+        if unsafe {
+            CfGetPlaceholderInfo(
+                handle,
+                CF_PLACEHOLDER_INFO_BASIC,
+                buf.as_mut_ptr().cast(),
+                buf_bytes,
+                Some(&mut returned),
+            )
+        }
+        .is_ok()
+            && (returned as usize) >= std::mem::offset_of!(CF_PLACEHOLDER_BASIC_INFO, FileIdentity)
+        {
+            let basic = unsafe { &*(buf.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>()) };
+            let id_offset = std::mem::offset_of!(CF_PLACEHOLDER_BASIC_INFO, FileIdentity);
+            let id_len = basic.FileIdentityLength as usize;
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), returned as usize)
+            };
+            if id_offset.saturating_add(id_len) <= raw_bytes.len() {
+                identity =
+                    crate::identity::PlaceholderIdentity::decode(&raw_bytes[id_offset..id_offset + id_len]).ok();
+            }
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+
+    Some(PlaceholderPinInfo {
+        identity,
+        is_dir: (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+        is_placeholder,
+        in_sync: state.contains(CF_PLACEHOLDER_STATE_IN_SYNC),
+        pinned: (tag_info.FileAttributes & FILE_ATTRIBUTE_PINNED.0) != 0,
+        unpinned: (tag_info.FileAttributes & FILE_ATTRIBUTE_UNPINNED.0) != 0,
+        recall_on_data_access: (tag_info.FileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0)
+            != 0
+            || (tag_info.FileAttributes & FILE_ATTRIBUTE_OFFLINE.0) != 0,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn read_placeholder_identity(path: &Path) -> Option<crate::identity::PlaceholderIdentity> {
+    read_placeholder_pin_info(path).and_then(|info| info.identity)
+}
+
+/// Clears `CF_IN_SYNC_STATE_IN_SYNC` on a placeholder (e.g. restored from Windows Recycle Bin)
+/// so the watcher and dirty scanner treat it as requiring upload.
+#[cfg(windows)]
+pub(crate) fn clear_in_sync_state(path: &Path) {
+    use windows::Win32::Storage::CloudFilters::{
+        CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PLACEHOLDER_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE,
+        CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState,
+    };
+
+    let Ok(handle) = open_no_recall_with_write_dac(path) else {
+        return;
+    };
+    let state =
+        unsafe { CfGetPlaceholderStateFromAttributeTag(handle.attrs, handle.reparse_tag) };
+    if state.contains(CF_PLACEHOLDER_STATE_IN_SYNC) {
+        let _ = unsafe {
+            CfSetInSyncState(
+                handle.handle,
+                CF_IN_SYNC_STATE_NOT_IN_SYNC,
+                CF_SET_IN_SYNC_FLAG_NONE,
+                None,
+            )
+        };
+    }
+}
+
+#[cfg(windows)]
+fn set_pin_state_unspecified_blocking(abs: &Path, rel: &str, echo: &EchoSuppressor) {
+    use windows::Win32::Storage::CloudFilters::{
+        CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_NONE, CfSetPinState,
+    };
+
+    let _guard = echo.suppress(rel, DEFAULT_ECHO_GRACE);
+    if let Ok(handle) = open_no_recall_for_pin_state(abs) {
+        let _ = unsafe {
+            CfSetPinState(
+                handle.handle,
+                CF_PIN_STATE_UNSPECIFIED,
+                CF_SET_PIN_FLAG_NONE,
+                None,
+            )
+        };
+    }
+}
+
+/// Dehydrates an `IN_SYNC` file placeholder via exclusive oplock and clears `FILE_ATTRIBUTE_UNPINNED`
+/// (`CF_PIN_STATE_UNSPECIFIED`). Skips locked or dirty (`!IN_SYNC`) files cleanly.
+/// Returns `Some(after_physical_bytes)` if dehydration ran.
+#[cfg(windows)]
+fn dehydrate_and_clear_unpinned_file_blocking(
+    abs: &Path,
+    rel: &str,
+    echo: &EchoSuppressor,
+) -> Option<u64> {
+    use windows::Win32::Storage::CloudFilters::{
+        CF_DEHYDRATE_FLAG_NONE, CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_STATE_IN_SYNC,
+        CF_SET_PIN_FLAG_NONE, CfDehydratePlaceholder, CfGetPlaceholderStateFromAttributeTag,
+        CfSetPinState,
+    };
+
+    let _guard = echo.suppress(rel, DEFAULT_ECHO_GRACE);
+    let oplock = match open_exclusive_oplock_with_attrs(abs, true, true) {
+        Ok(h) => h,
+        Err(OpenOplockError::Missing | OpenOplockError::Locked) => return None,
+        Err(OpenOplockError::Other(msg)) => {
+            tracing::debug!(rel_path = %rel, error = %msg, "skipping unpin dehydration");
+            return None;
+        }
+    };
+    let state = unsafe {
+        CfGetPlaceholderStateFromAttributeTag(oplock.attrs(), oplock.reparse_tag())
+    };
+    if !state.contains(CF_PLACEHOLDER_STATE_IN_SYNC) {
+        return None;
+    }
+
+    let dehyd_res = unsafe {
+        CfDehydratePlaceholder(
+            oplock.win32_handle(),
+            0,
+            -1,
+            CF_DEHYDRATE_FLAG_NONE,
+            None,
+        )
+    };
+    match dehyd_res {
+        Ok(()) => {
+            let _ = unsafe {
+                CfSetPinState(
+                    oplock.win32_handle(),
+                    CF_PIN_STATE_UNSPECIFIED,
+                    CF_SET_PIN_FLAG_NONE,
+                    None,
+                )
+            };
+            drop(oplock);
+            Some(crate::lru::physical_size_on_disk(abs).unwrap_or(0))
+        }
+        Err(err) => {
+            tracing::debug!(
+                rel_path = %rel,
+                error = %err,
+                "CfDehydratePlaceholder skipped for unpinned file"
+            );
+            None
+        }
+    }
+}
+
+/// Shared handler for `FILE_ATTRIBUTE_PINNED` / `FILE_ATTRIBUTE_UNPINNED` transitions invoked by
+/// BOTH `SyncRootWatcher` (files + directories, even when `InSync`) and `cf_cb_notify_file_close_completion`.
+#[cfg(windows)]
+pub(crate) async fn handle_pin_attributes_for_path(
+    sync_root: &Path,
+    rel_path: &str,
+    abs: &Path,
+    echo: &EchoSuppressor,
+    read_cache: Option<&Arc<ReadAheadCache>>,
+    pin_states: &Arc<Mutex<HashMap<NodeId, bool>>>,
+    backend: &dyn CfBackendPort,
+) {
+    let Some(info) = read_placeholder_pin_info(abs) else {
+        return;
+    };
+    if !info.is_placeholder {
+        return;
+    }
+    let Some(id) = info.identity else {
+        return;
+    };
+
+    if info.unpinned {
+        // User requested "Free up space" — ALWAYS handle even if file was previously unpinned.
+        {
+            let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+            guard.insert(id.node_id, false);
+        }
+        let _ = backend.on_pin_state_changed(id.node_id, false).await;
+
+        if !info.is_dir {
+            let abs_owned = abs.to_path_buf();
+            let rel_owned = rel_path.to_string();
+            let echo_cloned = echo.clone();
+            let after = tokio::task::spawn_blocking(move || {
+                dehydrate_and_clear_unpinned_file_blocking(&abs_owned, &rel_owned, &echo_cloned)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(after_bytes) = after {
+                if let Some(rc) = read_cache {
+                    rc.invalidate_node(id.node_id);
+                }
+                let _ = backend.update_hydrated_bytes(id.node_id, after_bytes).await;
+            }
+        } else {
+            // Directory "Free up space": dehydrate all IN_SYNC files recursively and clear UNPINNED.
+            let sync_root_owned = sync_root.to_path_buf();
+            let dir_abs = abs.to_path_buf();
+            let dir_rel = rel_path.to_string();
+            let echo_cloned = echo.clone();
+            let (child_unpinned_ids, dehydrated_files) = tokio::task::spawn_blocking(move || {
+                let mut unpinned_ids = Vec::new();
+                let mut dehydrated = Vec::new();
+                let entries = crate::watcher::collect_subtree_entries_sync(
+                    &dir_abs,
+                    crate::watcher::MAX_RESCAN_ENTRIES,
+                );
+                let mut subdirs = Vec::new();
+                for (child_abs, child_is_dir) in entries {
+                    let Some(child_rel) =
+                        crate::watcher::normalize_sync_root_rel_path(&sync_root_owned, &child_abs)
+                    else {
+                        continue;
+                    };
+                    if child_is_dir {
+                        subdirs.push((child_abs, child_rel));
+                        continue;
+                    }
+                    if let Some(cinfo) = read_placeholder_pin_info(&child_abs)
+                        && let Some(cid) = cinfo.identity
+                    {
+                        unpinned_ids.push(cid.node_id);
+                        if cinfo.in_sync
+                            && let Some(after_bytes) = dehydrate_and_clear_unpinned_file_blocking(
+                                &child_abs,
+                                &child_rel,
+                                &echo_cloned,
+                            )
+                        {
+                            dehydrated.push((cid.node_id, after_bytes));
+                        }
+                    }
+                }
+                for (sub_abs, sub_rel) in subdirs {
+                    if let Some(sinfo) = read_placeholder_pin_info(&sub_abs)
+                        && let Some(sid) = sinfo.identity
+                    {
+                        unpinned_ids.push(sid.node_id);
+                    }
+                    set_pin_state_unspecified_blocking(&sub_abs, &sub_rel, &echo_cloned);
+                }
+                set_pin_state_unspecified_blocking(&dir_abs, &dir_rel, &echo_cloned);
+                (unpinned_ids, dehydrated)
+            })
+            .await
+            .unwrap_or_default();
+
+            for child_id in child_unpinned_ids {
+                {
+                    let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+                    guard.insert(child_id, false);
+                }
+                let _ = backend.on_pin_state_changed(child_id, false).await;
+            }
+            for (child_id, after_bytes) in dehydrated_files {
+                if let Some(rc) = read_cache {
+                    rc.invalidate_node(child_id);
+                }
+                let _ = backend.update_hydrated_bytes(child_id, after_bytes).await;
+            }
+        }
+        return;
+    }
+
+    if info.pinned {
+        let prev = {
+            let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+            let prev = guard.get(&id.node_id).copied();
+            guard.insert(id.node_id, true);
+            prev
+        };
+        if prev != Some(true) {
+            let _ = backend.on_pin_state_changed(id.node_id, true).await;
+        }
+        if !info.is_dir {
+            let abs_ext = to_extended_win32_path(abs);
+            let logical_len = std::fs::symlink_metadata(&abs_ext)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let on_disk = crate::lru::physical_size_on_disk(abs).unwrap_or(logical_len);
+            if info.recall_on_data_access || (logical_len > 0 && on_disk < logical_len) {
+                let sync_root_owned = sync_root.to_path_buf();
+                let rel_owned = rel_path.to_string();
+                let echo_cloned = echo.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _g = echo_cloned.suppress(&rel_owned, DEFAULT_ECHO_GRACE);
+                    if let Err(err) = hydrate_placeholder_at(&sync_root_owned, &rel_owned, 0, -1) {
+                        tracing::debug!(
+                            rel_path = %rel_owned,
+                            error = %err,
+                            "pinned file hydration skipped"
+                        );
+                    }
+                });
+            }
+        } else {
+            // Directory "Always keep on this device": notify & hydrate nested placeholders recursively.
+            let sync_root_owned = sync_root.to_path_buf();
+            let dir_abs = abs.to_path_buf();
+            let children = tokio::task::spawn_blocking(move || {
+                let entries = crate::watcher::collect_subtree_entries_sync(
+                    &dir_abs,
+                    crate::watcher::MAX_RESCAN_ENTRIES,
+                );
+                let mut found = Vec::new();
+                for (child_abs, child_is_dir) in entries {
+                    let Some(child_rel) =
+                        crate::watcher::normalize_sync_root_rel_path(&sync_root_owned, &child_abs)
+                    else {
+                        continue;
+                    };
+                    if let Some(cinfo) = read_placeholder_pin_info(&child_abs)
+                        && let Some(cid) = cinfo.identity
+                    {
+                        let needs_hydrate = if child_is_dir {
+                            false
+                        } else {
+                            let child_ext = to_extended_win32_path(&child_abs);
+                            let logical_len = std::fs::symlink_metadata(&child_ext)
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let on_disk =
+                                crate::lru::physical_size_on_disk(&child_abs).unwrap_or(logical_len);
+                            cinfo.recall_on_data_access || (logical_len > 0 && on_disk < logical_len)
+                        };
+                        found.push((cid.node_id, child_rel, needs_hydrate));
+                    }
+                }
+                found
+            })
+            .await
+            .unwrap_or_default();
+
+            let mut to_hydrate = Vec::new();
+            for (child_id, child_rel, needs_hydrate) in children {
+                let child_prev = {
+                    let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+                    let p = guard.get(&child_id).copied();
+                    guard.insert(child_id, true);
+                    p
+                };
+                if child_prev != Some(true) {
+                    let _ = backend.on_pin_state_changed(child_id, true).await;
+                }
+                if needs_hydrate {
+                    to_hydrate.push(child_rel);
+                }
+            }
+            if !to_hydrate.is_empty() {
+                let sync_root_owned = sync_root.to_path_buf();
+                let echo_cloned = echo.clone();
+                tokio::task::spawn_blocking(move || {
+                    for rel in to_hydrate {
+                        let _g = echo_cloned.suppress(&rel, DEFAULT_ECHO_GRACE);
+                        if let Err(err) = hydrate_placeholder_at(&sync_root_owned, &rel, 0, -1) {
+                            tracing::debug!(
+                                rel_path = %rel,
+                                error = %err,
+                                "pinned directory child hydration skipped"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+        return;
+    }
+
+    // Neither PINNED nor UNPINNED: only notify backend if transitioning away from previously pinned.
+    let cleared_pin = {
+        let mut guard = pin_states.lock().expect("pin_states lock poisoned");
+        match guard.get(&id.node_id).copied() {
+            Some(true) => {
+                guard.insert(id.node_id, false);
+                true
+            }
+            None => {
+                guard.insert(id.node_id, false);
+                false
+            }
+            Some(false) => false,
+        }
+    };
+    if cleared_pin {
+        let _ = backend.on_pin_state_changed(id.node_id, false).await;
+    }
+}
+
 pub(crate) fn build_catalog_rel_paths(
     expected: &[RemoteNodeEntry],
 ) -> Vec<(String, &RemoteNodeEntry)> {
-    let by_id: HashMap<NodeId, &RemoteNodeEntry> = expected.iter().map(|e| (e.node_id, e)).collect();
+    let by_id: HashMap<NodeId, &RemoteNodeEntry> = expected
+        .iter()
+        .filter(|e| !e.node_id.is_nil())
+        .map(|e| (e.node_id, e))
+        .collect();
     let mut out = Vec::with_capacity(expected.len());
 
     for entry in expected {
+        if entry.node_id.is_nil() {
+            continue;
+        }
         let mut parts = Vec::new();
         let mut cur = Some(entry);
         let mut seen = std::collections::HashSet::new();
@@ -947,6 +1949,7 @@ pub(crate) fn build_catalog_rel_paths(
             parts.push(name);
             cur = match node.parent_id {
                 None => None,
+                Some(pid) if pid.is_nil() => None,
                 Some(pid) => match by_id.get(&pid) {
                     Some(parent) if parent.is_dir => Some(*parent),
                     _ => {
@@ -1090,7 +2093,7 @@ pub(crate) fn open_exclusive_oplock_with_attrs(
     };
     use windows::core::PCWSTR;
 
-    let wide = to_wide_null(&path.to_string_lossy());
+    let wide = to_wide_win32_path(path);
     let mut flags = CF_OPEN_FILE_FLAG_EXCLUSIVE;
     if write_access {
         flags |= CF_OPEN_FILE_FLAG_WRITE_ACCESS;
@@ -1253,18 +2256,35 @@ impl Drop for NoRecallHandle {
 /// files (such as `.git/objects/*`). Falls back to clearing+restoring `FILE_ATTRIBUTE_READONLY` if needed.
 #[cfg(windows)]
 fn open_no_recall_with_write_dac(path: &Path) -> Result<NoRecallHandle> {
+    use windows::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, WRITE_DAC};
+
+    let access = FILE_READ_ATTRIBUTES.0 | WRITE_DAC.0;
+    open_no_recall_with_access(path, access)
+}
+
+#[cfg(windows)]
+fn open_no_recall_for_pin_state(path: &Path) -> Result<NoRecallHandle> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, WRITE_DAC,
+    };
+
+    let access = FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0 | WRITE_DAC.0;
+    open_no_recall_with_access(path, access)
+}
+
+#[cfg(windows)]
+fn open_no_recall_with_access(path: &Path, access: u32) -> Result<NoRecallHandle> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileAttributeTagInfo, GetFileAttributesW, GetFileInformationByHandleEx,
-        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SetFileAttributesW, WRITE_DAC,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+        GetFileAttributesW, GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        SetFileAttributesW,
     };
     use windows::core::PCWSTR;
 
-    let access = FILE_READ_ATTRIBUTES.0 | WRITE_DAC.0;
-    let wide = to_wide_null(&path.to_string_lossy());
+    let wide = to_wide_win32_path(path);
     let mut restore_readonly = None;
 
     let handle = match unsafe {
@@ -1392,7 +2412,7 @@ fn open_no_recall_with_attrs(
     } else {
         GENERIC_READ.0
     };
-    let wide = to_wide_null(&path.to_string_lossy());
+    let wide = to_wide_win32_path(path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR::from_raw(wide.as_ptr()),
@@ -1487,6 +2507,7 @@ fn cf_fail_fetch_data(
     request_key: i64,
     offset: u64,
     remaining_len: u64,
+    file_size: u64,
     status: windows::Win32::Foundation::NTSTATUS,
 ) -> Result<()> {
     use windows::Win32::Storage::CloudFilters::{
@@ -1495,6 +2516,7 @@ fn cf_fail_fetch_data(
         CF_OPERATION_TYPE_TRANSFER_DATA, CfExecute,
     };
 
+    let (aligned_offset, aligned_len) = align_cf_error_range(offset, remaining_len, file_size);
     let op_info = CF_OPERATION_INFO {
         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
         Type: CF_OPERATION_TYPE_TRANSFER_DATA,
@@ -1511,8 +2533,8 @@ fn cf_fail_fetch_data(
                 Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                 CompletionStatus: status,
                 Buffer: std::ptr::null(),
-                Offset: offset as i64,
-                Length: remaining_len as i64,
+                Offset: aligned_offset as i64,
+                Length: aligned_len as i64,
             },
         },
     };
@@ -1550,6 +2572,7 @@ unsafe extern "system" fn cf_cb_fetch_data(
                 request_key,
                 req_offset,
                 req_len,
+                file_size,
                 windows::Win32::Foundation::STATUS_CLOUD_FILE_UNSUCCESSFUL,
             ) {
                 tracing::warn!(error = %err, "CfExecute(TRANSFER_DATA) failed on missing identity");
@@ -1557,6 +2580,8 @@ unsafe extern "system" fn cf_cb_fetch_data(
             return;
         };
 
+        let rel_path = callback_rel_path(&ctx.sync_root, info);
+        let sync_root = ctx.sync_root.clone();
         let (aligned_start, aligned_len) =
             crate::readahead::align_range_to_blocks(req_offset, req_len, file_size);
         let cancel_token = ctx.cancels.register(transfer_key, request_key);
@@ -1566,11 +2591,13 @@ unsafe extern "system" fn cf_cb_fetch_data(
 
         ctx.rt.spawn(async move {
             use windows::Win32::Foundation::{
-                STATUS_CANCELLED, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+                STATUS_CLOUD_FILE_REQUEST_CANCELED, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
             };
             use windows::Win32::Storage::CloudFilters::CfReportProviderProgress;
 
             const STREAM_CHUNK_BYTES: u64 = 1024 * 1024; // 1 MiB slices (4 x 256 KiB blocks)
+            const PROGRESS_HEARTBEAT_SECS: u64 = 15; // Keep cldflt.sys 60 s I/O watchdog alive
+
             if aligned_len == 0 {
                 if req_len == 0 {
                     if let Err(err) = cf_transfer_data(
@@ -1589,6 +2616,7 @@ unsafe extern "system" fn cf_cb_fetch_data(
                     request_key,
                     req_offset,
                     req_len,
+                    file_size,
                     STATUS_CLOUD_FILE_UNSUCCESSFUL,
                 ) {
                     tracing::warn!(error = %err, "CfExecute(TRANSFER_DATA) failed on out-of-range read");
@@ -1611,7 +2639,8 @@ unsafe extern "system" fn cf_cb_fetch_data(
                         request_key,
                         offset,
                         remaining,
-                        STATUS_CANCELLED,
+                        file_size,
+                        STATUS_CLOUD_FILE_REQUEST_CANCELED,
                     ) {
                         tracing::warn!(node_id = %identity.node_id, offset, error = %err, "CfExecute(TRANSFER_DATA cancel) failed");
                     }
@@ -1619,10 +2648,31 @@ unsafe extern "system" fn cf_cb_fetch_data(
                     break;
                 }
                 let step = remaining.min(STREAM_CHUNK_BYTES);
-                match read_cache
-                    .read_aligned_range(identity.node_id, offset, step, file_size, Some(&cancel_token))
-                    .await
-                {
+                let read_fut = read_cache.read_aligned_range(
+                    identity.node_id,
+                    offset,
+                    step,
+                    file_size,
+                    Some(&cancel_token),
+                );
+                tokio::pin!(read_fut);
+                let mut heartbeat = tokio::time::interval(Duration::from_secs(PROGRESS_HEARTBEAT_SECS));
+                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                heartbeat.tick().await;
+                let read_res = loop {
+                    tokio::select! {
+                        res = &mut read_fut => break res,
+                        _ = heartbeat.tick() => {
+                            let _ = CfReportProviderProgress(
+                                conn_key,
+                                transfer_key,
+                                total_progress,
+                                completed.min(total_progress),
+                            );
+                        }
+                    }
+                };
+                match read_res {
                     Ok((chunk_off, bytes)) => {
                         if bytes.len() < step as usize {
                             tracing::warn!(
@@ -1638,6 +2688,7 @@ unsafe extern "system" fn cf_cb_fetch_data(
                                 request_key,
                                 offset,
                                 remaining,
+                                file_size,
                                 STATUS_CLOUD_FILE_UNSUCCESSFUL,
                             ) {
                                 tracing::warn!(node_id = %identity.node_id, offset, error = %err, "CfExecute(TRANSFER_DATA short read fail) failed");
@@ -1673,7 +2724,8 @@ unsafe extern "system" fn cf_cb_fetch_data(
                             request_key,
                             offset,
                             remaining,
-                            STATUS_CANCELLED,
+                            file_size,
+                            STATUS_CLOUD_FILE_REQUEST_CANCELED,
                         ) {
                             tracing::warn!(node_id = %identity.node_id, offset, error = %err, "CfExecute(TRANSFER_DATA cancel) failed");
                         }
@@ -1688,6 +2740,7 @@ unsafe extern "system" fn cf_cb_fetch_data(
                             request_key,
                             offset,
                             remaining,
+                            file_size,
                             STATUS_CLOUD_FILE_UNSUCCESSFUL,
                         ) {
                             tracing::warn!(node_id = %identity.node_id, offset, error = %exec_err, "CfExecute(TRANSFER_DATA error) failed");
@@ -1700,8 +2753,14 @@ unsafe extern "system" fn cf_cb_fetch_data(
 
             cancels.remove(transfer_key, request_key);
             if ok {
+                let reported_bytes = rel_path
+                    .as_deref()
+                    .and_then(|r| safe_join_rel_path(&sync_root, r).ok())
+                    .and_then(|abs| crate::lru::physical_size_on_disk(&abs).ok())
+                    .map(|phys| phys.max(completed.max(0) as u64))
+                    .unwrap_or_else(|| completed.max(0) as u64);
                 let _ = backend
-                    .record_access(identity.node_id, completed.max(0) as u64)
+                    .record_access(identity.node_id, reported_bytes)
                     .await;
             }
         });
@@ -1892,10 +2951,10 @@ unsafe extern "system" fn cf_cb_notify_delete(
         let conn_key = info.ConnectionKey;
         let transfer_key = info.TransferKey;
         let request_key = info.RequestKey;
-        let is_dir = params
-            .Anonymous
-            .Delete
-            .Flags
+        let delete_flags = params.Anonymous.Delete.Flags;
+        let is_undelete = delete_flags
+            .contains(windows::Win32::Storage::CloudFilters::CF_CALLBACK_DELETE_FLAG_IS_UNDELETE);
+        let is_dir = delete_flags
             .contains(windows::Win32::Storage::CloudFilters::CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY);
         let rel_path = callback_rel_path(&ctx.sync_root, info);
         let echo = Arc::clone(&ctx.echo);
@@ -1910,17 +2969,22 @@ unsafe extern "system" fn cf_cb_notify_delete(
                 CF_OPERATION_TYPE_ACK_DELETE, CfExecute,
             };
 
-            let status = match rel_path {
-                Some(ref rel) if !echo.is_suppressed(rel) && !ignore.is_ignored_str(rel) => {
-                    match backend.on_local_delete(rel, is_dir).await {
-                        Ok(()) => STATUS_SUCCESS,
-                        Err(err) => {
-                            tracing::warn!(rel_path = %rel, error = %err, "NOTIFY_DELETE backend error");
-                            STATUS_CLOUD_FILE_UNSUCCESSFUL
+            let status = if is_undelete {
+                // Clearing delete-disposition is NOT a deletion; ACK cleanly without trashing.
+                STATUS_SUCCESS
+            } else {
+                match rel_path {
+                    Some(ref rel) if !echo.is_suppressed(rel) && !ignore.is_ignored_str(rel) => {
+                        match backend.on_local_delete(rel, is_dir).await {
+                            Ok(()) => STATUS_SUCCESS,
+                            Err(err) => {
+                                tracing::warn!(rel_path = %rel, error = %err, "NOTIFY_DELETE backend error");
+                                STATUS_CLOUD_FILE_UNSUCCESSFUL
+                            }
                         }
                     }
+                    _ => STATUS_SUCCESS,
                 }
-                _ => STATUS_SUCCESS,
             };
 
             let op_info = CF_OPERATION_INFO {
@@ -1982,7 +3046,9 @@ unsafe extern "system" fn cf_cb_notify_rename(
         let new_rel = crate::watcher::normalize_sync_root_rel_path(&ctx.sync_root, Path::new(&target_full));
 
         let echo = Arc::clone(&ctx.echo);
+        let ignore = Arc::clone(&ctx.ignore);
         let backend = Arc::clone(&ctx.backend);
+        let sync_root = ctx.sync_root.clone();
 
         ctx.rt.spawn(async move {
             use windows::Win32::Foundation::{STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS};
@@ -1995,6 +3061,10 @@ unsafe extern "system" fn cf_cb_notify_rename(
             let suppressed = old_rel.as_deref().is_some_and(|p| echo.is_suppressed(p))
                 || new_rel.as_deref().is_some_and(|p| echo.is_suppressed(p));
 
+            // Track moves INTO the sync root (e.g. Recycle Bin restore or same-volume drag in)
+            // so we process them AFTER ACK_RENAME completes the OS rename.
+            let mut moved_into_root: Option<(String, bool)> = None;
+
             let status = if suppressed {
                 STATUS_SUCCESS
             } else {
@@ -2003,7 +3073,12 @@ unsafe extern "system" fn cf_cb_notify_rename(
                         backend.on_local_rename(&old_r, &new_r).await
                     }
                     (true, false, Some(old_r), _) => backend.on_local_delete(&old_r, is_dir).await,
-                    (false, true, _, Some(new_r)) if is_dir => backend.on_local_mkdir(&new_r).await,
+                    (false, true, _, Some(new_r)) => {
+                        if !ignore.is_ignored_str(&new_r) {
+                            moved_into_root = Some((new_r, is_dir));
+                        }
+                        Ok(())
+                    }
                     _ => Ok(()),
                 };
                 match res {
@@ -2015,25 +3090,116 @@ unsafe extern "system" fn cf_cb_notify_rename(
                 }
             };
 
-            let op_info = CF_OPERATION_INFO {
-                StructSize: size_of::<CF_OPERATION_INFO>() as u32,
-                Type: CF_OPERATION_TYPE_ACK_RENAME,
-                ConnectionKey: conn_key,
-                TransferKey: transfer_key,
-                CorrelationVector: std::ptr::null(),
-                SyncStatus: std::ptr::null(),
-                RequestKey: request_key,
-            };
-            let mut op_params = CF_OPERATION_PARAMETERS {
-                ParamSize: cf_op_param_size!(CF_OPERATION_PARAMETERS_0_6),
-                Anonymous: CF_OPERATION_PARAMETERS_0 {
-                    AckRename: CF_OPERATION_PARAMETERS_0_6 {
-                        Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
-                        CompletionStatus: status,
+            let ack_ok = {
+                let op_info = CF_OPERATION_INFO {
+                    StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                    Type: CF_OPERATION_TYPE_ACK_RENAME,
+                    ConnectionKey: conn_key,
+                    TransferKey: transfer_key,
+                    CorrelationVector: std::ptr::null(),
+                    SyncStatus: std::ptr::null(),
+                    RequestKey: request_key,
+                };
+                let mut op_params = CF_OPERATION_PARAMETERS {
+                    ParamSize: cf_op_param_size!(CF_OPERATION_PARAMETERS_0_6),
+                    Anonymous: CF_OPERATION_PARAMETERS_0 {
+                        AckRename: CF_OPERATION_PARAMETERS_0_6 {
+                            Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
+                            CompletionStatus: status,
+                        },
                     },
-                },
+                };
+                CfExecute(&op_info, &mut op_params).is_ok()
             };
-            let _ = CfExecute(&op_info, &mut op_params);
+
+            if ack_ok
+                && status == STATUS_SUCCESS
+                && let Some((new_r, moved_is_dir)) = moved_into_root
+                && let Ok(new_abs) = safe_join_rel_path(&sync_root, &new_r)
+            {
+                // Wait briefly for Windows to finish moving the entry into `new_abs`.
+                let new_ext = to_extended_win32_path(&new_abs);
+                for _ in 0..40 {
+                    if std::fs::symlink_metadata(&new_ext).is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if std::fs::symlink_metadata(&new_ext).is_err() {
+                    return;
+                }
+                if moved_is_dir {
+                    let dir_for_clear = new_abs.clone();
+                    let _ = tokio::task::spawn_blocking(move || clear_in_sync_state(&dir_for_clear)).await;
+                    if let Err(err) = backend.on_local_mkdir(&new_r).await {
+                        tracing::warn!(rel_path = %new_r, error = %err, "moved-in dir on_local_mkdir failed");
+                    }
+                    let nested = crate::watcher::collect_subtree_entries(
+                        new_abs.clone(),
+                        crate::watcher::MAX_RESCAN_ENTRIES,
+                    )
+                    .await;
+                    let mut nested_dirs = Vec::new();
+                    let mut nested_files = Vec::new();
+                    for (child_abs, child_is_dir) in nested {
+                        let Some(child_rel) =
+                            crate::watcher::normalize_sync_root_rel_path(&sync_root, &child_abs)
+                        else {
+                            continue;
+                        };
+                        if ignore.is_ignored_str(&child_rel) || echo.is_suppressed(&child_rel) {
+                            continue;
+                        }
+                        if child_is_dir {
+                            nested_dirs.push((child_rel, child_abs));
+                        } else {
+                            nested_files.push((child_rel, child_abs));
+                        }
+                    }
+                    nested_dirs.sort_by_key(|(r, _)| (r.matches('/').count(), r.to_lowercase()));
+                    nested_files.sort_by_key(|(r, _)| r.to_lowercase());
+                    for (child_rel, child_abs) in nested_dirs {
+                        let abs_c = child_abs.clone();
+                        let _ = tokio::task::spawn_blocking(move || clear_in_sync_state(&abs_c)).await;
+                        if let Err(err) = backend.on_local_mkdir(&child_rel).await {
+                            tracing::warn!(rel_path = %child_rel, error = %err, "moved-in nested mkdir failed");
+                        }
+                    }
+                    for (child_rel, child_abs) in nested_files {
+                        let abs_c = child_abs.clone();
+                        let _ = tokio::task::spawn_blocking(move || clear_in_sync_state(&abs_c)).await;
+                        let child_ext = to_extended_win32_path(&child_abs);
+                        if let Ok(meta) = std::fs::symlink_metadata(&child_ext)
+                            && meta.is_file()
+                        {
+                            let mtime_ms = meta
+                                .modified()
+                                .map(crate::identity::unix_ms_from_system_time)
+                                .unwrap_or(0);
+                            if let Err(err) = backend
+                                .on_local_dirty(&child_rel, meta.len(), mtime_ms)
+                                .await
+                            {
+                                tracing::warn!(rel_path = %child_rel, error = %err, "moved-in nested dirty failed");
+                            }
+                        }
+                    }
+                } else {
+                    let abs_c = new_abs.clone();
+                    let _ = tokio::task::spawn_blocking(move || clear_in_sync_state(&abs_c)).await;
+                    if let Ok(meta) = std::fs::symlink_metadata(&new_ext)
+                        && meta.is_file()
+                    {
+                        let mtime_ms = meta
+                            .modified()
+                            .map(crate::identity::unix_ms_from_system_time)
+                            .unwrap_or(0);
+                        if let Err(err) = backend.on_local_dirty(&new_r, meta.len(), mtime_ms).await {
+                            tracing::warn!(rel_path = %new_r, error = %err, "moved-in file dirty upload failed");
+                        }
+                    }
+                }
+            }
         });
     });
 }
@@ -2068,43 +3234,27 @@ unsafe extern "system" fn cf_cb_notify_file_close_completion(
         let Ok(abs) = safe_join_rel_path(&ctx.sync_root, &rel) else {
             return;
         };
-        let identity = callback_identity(info);
+        let sync_root = ctx.sync_root.clone();
         let backend = Arc::clone(&ctx.backend);
+        let echo = Arc::clone(&ctx.echo);
+        let read_cache = Arc::clone(&ctx.read_cache);
         let pin_states = Arc::clone(&ctx.pin_states);
 
         ctx.rt.spawn(async move {
-            use windows::Win32::Storage::FileSystem::{
-                FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED, GetFileAttributesW,
-                INVALID_FILE_ATTRIBUTES,
-            };
-            use windows::core::PCWSTR;
+            handle_pin_attributes_for_path(
+                &sync_root,
+                &rel,
+                &abs,
+                &echo,
+                Some(&read_cache),
+                &pin_states,
+                backend.as_ref(),
+            )
+            .await;
 
-            if let Some(id) = identity {
-                let wide = to_wide_null(&abs.to_string_lossy());
-                let attrs = GetFileAttributesW(PCWSTR::from_raw(wide.as_ptr()));
-                if attrs != INVALID_FILE_ATTRIBUTES {
-                    let pinned = (attrs & FILE_ATTRIBUTE_PINNED.0) != 0;
-                    let explicitly_unpinned = (attrs & FILE_ATTRIBUTE_UNPINNED.0) != 0;
-                    let should_persist = {
-                        let mut guard = pin_states.lock().expect("pin_states lock poisoned");
-                        let prev = guard.get(&id.node_id).copied();
-                        if prev == Some(pinned) {
-                            false
-                        } else if prev.is_none() && !pinned && !explicitly_unpinned {
-                            guard.insert(id.node_id, false);
-                            false
-                        } else {
-                            guard.insert(id.node_id, pinned);
-                            true
-                        }
-                    };
-                    if should_persist {
-                        let _ = backend.on_pin_state_changed(id.node_id, pinned).await;
-                    }
-                }
-            }
+            let abs_ext = to_extended_win32_path(&abs);
             if !crate::watcher::is_in_sync_placeholder(&abs)
-                && let Ok(meta) = std::fs::symlink_metadata(&abs)
+                && let Ok(meta) = std::fs::symlink_metadata(&abs_ext)
                 && meta.is_file()
             {
                 let mtime_ms = meta
@@ -2113,6 +3263,75 @@ unsafe extern "system" fn cf_cb_notify_file_close_completion(
                     .unwrap_or(0);
                 let _ = backend.on_local_dirty(&rel, meta.len(), mtime_ms).await;
             }
+        });
+    });
+}
+
+/// Vetoes dehydration of dirty (`!IN_SYNC`) placeholders with `STATUS_CLOUD_FILE_NOT_IN_SYNC`
+/// so Windows / Explorer "Free up space" can never discard unuploaded local edits.
+#[cfg(windows)]
+unsafe extern "system" fn cf_cb_notify_dehydrate(
+    info: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_INFO,
+    _params: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        if info.is_null() {
+            return;
+        }
+        let info = &*info;
+        if info.CallbackContext.is_null() {
+            return;
+        }
+        let ctx = &*(info.CallbackContext.cast::<CallbackCtx>());
+        let conn_key = info.ConnectionKey;
+        let transfer_key = info.TransferKey;
+        let request_key = info.RequestKey;
+        let rel_path = callback_rel_path(&ctx.sync_root, info);
+        let sync_root = ctx.sync_root.clone();
+
+        ctx.rt.spawn(async move {
+            use windows::Win32::Foundation::{STATUS_CLOUD_FILE_NOT_IN_SYNC, STATUS_SUCCESS};
+            use windows::Win32::Storage::CloudFilters::{
+                CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
+                CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_5,
+                CF_OPERATION_TYPE_ACK_DEHYDRATE, CfExecute,
+            };
+
+            let status = match rel_path
+                .as_deref()
+                .and_then(|r| safe_join_rel_path(&sync_root, r).ok())
+            {
+                Some(abs) if !crate::watcher::is_in_sync_placeholder(&abs) => {
+                    tracing::info!(
+                        path = %abs.display(),
+                        "vetoing dehydration of dirty (!IN_SYNC) file"
+                    );
+                    STATUS_CLOUD_FILE_NOT_IN_SYNC
+                }
+                _ => STATUS_SUCCESS,
+            };
+
+            let op_info = CF_OPERATION_INFO {
+                StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
+                ConnectionKey: conn_key,
+                TransferKey: transfer_key,
+                CorrelationVector: std::ptr::null(),
+                SyncStatus: std::ptr::null(),
+                RequestKey: request_key,
+            };
+            let mut op_params = CF_OPERATION_PARAMETERS {
+                ParamSize: cf_op_param_size!(CF_OPERATION_PARAMETERS_0_5),
+                Anonymous: CF_OPERATION_PARAMETERS_0 {
+                    AckDehydrate: CF_OPERATION_PARAMETERS_0_5 {
+                        Flags: CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
+                        CompletionStatus: status,
+                        FileIdentity: std::ptr::null(),
+                        FileIdentityLength: 0,
+                    },
+                },
+            };
+            let _ = CfExecute(&op_info, &mut op_params);
         });
     });
 }
@@ -2153,6 +3372,9 @@ mod tests {
         assert!(matches_cf_pattern("doc?.txt", "doc1.txt"));
         assert!(!matches_cf_pattern("doc?.txt", "doc10.txt"));
         assert!(!matches_cf_pattern("*.pdf", "report.docx"));
+        // Unicode / Vietnamese case-insensitive wildcard matching.
+        assert!(matches_cf_pattern("BÁO*.docx", "báo cáo.docx"));
+        assert!(matches_cf_pattern("ĐỀ_ÁN_?.pdf", "đề_án_1.pdf"));
     }
 
     #[test]
@@ -2262,5 +3484,159 @@ mod tests {
             .map(|(r, _)| r)
             .collect();
         assert_eq!(resolved, vec!["Docs", "Docs/report.pdf"]);
+    }
+
+    #[test]
+    fn build_catalog_rel_paths_treats_nil_parent_id_as_root() {
+        let dir_id = NodeId::new();
+        let top_file_id = NodeId::new();
+        let nested_file_id = NodeId::new();
+
+        let entries = vec![
+            // Synthetic root entry itself must be skipped safely if present.
+            RemoteNodeEntry {
+                node_id: NodeId::nil(),
+                parent_id: None,
+                name: "/".into(),
+                is_dir: true,
+                size: 0,
+                mtime_ms: 0,
+                created_ms: 0,
+            },
+            RemoteNodeEntry {
+                node_id: top_file_id,
+                parent_id: Some(NodeId::nil()),
+                name: "readme.md".into(),
+                is_dir: false,
+                size: 42,
+                mtime_ms: 0,
+                created_ms: 0,
+            },
+            RemoteNodeEntry {
+                node_id: dir_id,
+                parent_id: Some(NodeId::nil()),
+                name: "Work".into(),
+                is_dir: true,
+                size: 0,
+                mtime_ms: 0,
+                created_ms: 0,
+            },
+            RemoteNodeEntry {
+                node_id: nested_file_id,
+                parent_id: Some(dir_id),
+                name: "plan.docx".into(),
+                is_dir: false,
+                size: 128,
+                mtime_ms: 0,
+                created_ms: 0,
+            },
+        ];
+
+        let resolved: Vec<String> = build_catalog_rel_paths(&entries)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(resolved, vec!["Work", "readme.md", "Work/plan.docx"]);
+    }
+
+    #[test]
+    fn extended_win32_path_helper_applies_prefix_for_long_paths_only() {
+        assert_eq!(
+            to_extended_win32_path_str(r"D:\TeleMount\short.txt"),
+            r"D:\TeleMount\short.txt"
+        );
+        let long_drive = format!(r"D:\TeleMount\{}\file.txt", "a".repeat(250));
+        assert!(long_drive.len() >= 248);
+        assert_eq!(
+            to_extended_win32_path_str(&long_drive),
+            format!(r"\\?\{long_drive}")
+        );
+        let long_unc = format!(r"\\server\share\{}\file.txt", "b".repeat(250));
+        assert_eq!(
+            to_extended_win32_path_str(&long_unc),
+            format!(r"\\?\UNC\server\share\{}\file.txt", "b".repeat(250))
+        );
+        let already = format!(r"\\?\D:\{}", "c".repeat(260));
+        assert_eq!(to_extended_win32_path_str(&already), already);
+    }
+
+    #[test]
+    fn align_cf_error_range_aligns_4k_and_clamps_to_eof() {
+        assert_eq!(align_cf_error_range(100, 200, 5000), (0, 4096));
+        assert_eq!(align_cf_error_range(4000, 1000, 5000), (0, 5000));
+        assert_eq!(align_cf_error_range(4500, 500, 5000), (4096, 904));
+        assert_eq!(align_cf_error_range(0, 100, 100), (0, 100));
+        assert_eq!(align_cf_error_range(0, 100, 0), (0, 0));
+        assert_eq!(align_cf_error_range(6000, 100, 5000), (0, 0));
+    }
+
+    #[test]
+    fn placeholder_identity_matches_checks_node_id_strictly() {
+        let a = NodeId::new();
+        let b = NodeId::new();
+        let id_a = crate::identity::PlaceholderIdentity::new(a, false);
+        assert!(placeholder_identity_matches(Some(id_a), a));
+        assert!(!placeholder_identity_matches(Some(id_a), b));
+        assert!(!placeholder_identity_matches(None, a));
+    }
+
+    #[test]
+    fn clear_readonly_recursive_allows_removing_readonly_tree() {
+        let base = std::env::temp_dir().join(format!("tm-cfapi-ro-{}", NodeId::new()));
+        let obj_dir = base.join(".git/objects/ab");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        let ro_file = obj_dir.join("123456");
+        std::fs::write(&ro_file, b"packobj").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        clear_readonly_recursive(&base);
+        std::fs::remove_dir_all(&base).expect("readonly tree should remove cleanly");
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn scan_dirty_local_entries_returns_dirs_first_and_skips_ignored_and_echoed() {
+        let base = std::env::temp_dir().join(format!("tm-cfapi-scan-{}", NodeId::new()));
+        std::fs::create_dir_all(base.join("a/b")).unwrap();
+        std::fs::write(base.join("top.txt"), b"hello").unwrap();
+        std::fs::write(base.join("a/b/deep.txt"), b"world").unwrap();
+        std::fs::write(base.join("draft.tmp"), b"ignored").unwrap();
+        std::fs::write(base.join("echoed.txt"), b"suppressed").unwrap();
+
+        let ignore = IgnoreMatcher::default_trash();
+        let echo = EchoSuppressor::new();
+        let _g = echo.suppress("echoed.txt", Duration::from_secs(5));
+
+        let entries = scan_dirty_local_entries_at(&base, &ignore, &echo, 100);
+        let summary: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.is_dir))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("a", true),
+                ("a/b", true),
+                ("top.txt", false),
+                ("a/b/deep.txt", false),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_root_config_wires_cache_limit_and_read_ahead_bytes() {
+        let cfg = SyncRootConfig::new(PathBuf::from(r"D:\TeleMount"))
+            .with_cache_limit_bytes(5 * 1024 * 1024 * 1024)
+            .with_read_ahead_bytes(8 * 1024 * 1024);
+        assert_eq!(cfg.cache_limit_bytes, 5 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.read_ahead_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.effective_read_ahead_bytes(), 8 * 1024 * 1024);
+
+        let mut cfg_direct = SyncRootConfig::new(PathBuf::from(r"D:\TeleMount"));
+        cfg_direct.read_ahead_bytes = 2 * 1024 * 1024;
+        assert_eq!(cfg_direct.effective_read_ahead_bytes(), 2 * 1024 * 1024);
     }
 }

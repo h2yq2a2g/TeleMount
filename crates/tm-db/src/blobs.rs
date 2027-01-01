@@ -477,6 +477,60 @@ impl Database {
         self.relocate_pack_extents_with_op(old_blob_id, new_blob, moves, None)
     }
 
+    /// Lists blobs with `tg_msg_id = 0` that have neither a `pending_packs` row nor any
+    /// `blob_replicas` row (orphaned/corrupted staged blobs missed by `list_uploaded_blobs`).
+    pub fn list_unbacked_staged_blobs(&self) -> Result<Vec<Blob>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {BLOB_COLS} FROM blobs b
+                 WHERE b.tg_msg_id = 0
+                   AND NOT EXISTS (SELECT 1 FROM pending_packs pp WHERE pp.blob_id = b.blob_id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM blob_replicas br
+                       WHERE br.blob_id = b.blob_id AND br.replica_msg_id > 0
+                   )
+                 ORDER BY b.created_at ASC"
+            ))
+            .map_err(map_sql_err)?;
+        let rows = stmt.query_map([], row_to_blob).map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sql_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a single blob and its replica rows from local SQLite ONLY if it has zero
+    /// references in `version_extents`, `pending_packs`, and `upload_checkpoints`.
+    /// Does NOT enqueue `pending_tg_deletes` (used on peers after remote compaction/prune).
+    pub fn delete_blob_if_unreferenced_local(&self, blob_id: BlobId) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let bid = blob_id.to_hyphenated();
+        let still_referenced: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM version_extents WHERE blob_id = ?1)
+                     OR EXISTS(SELECT 1 FROM pending_packs WHERE blob_id = ?1)
+                     OR EXISTS(SELECT 1 FROM upload_checkpoints WHERE blob_id = ?1)",
+                [&bid],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if still_referenced {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM blob_replicas WHERE blob_id = ?1", [&bid])
+            .map_err(map_sql_err)?;
+        let deleted = tx
+            .execute("DELETE FROM blobs WHERE blob_id = ?1", [&bid])
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(deleted > 0)
+    }
+
     /// Finds blobs with zero references in `version_extents`, `pending_packs`, or `upload_checkpoints`.
     pub fn find_orphan_blobs(&self) -> Result<Vec<Blob>> {
         let conn = self.lock()?;
@@ -559,9 +613,11 @@ impl Database {
             let replicas: Vec<(AccountId, i64, i64)> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT br.account_id, a.channel_id, br.replica_msg_id
+                        "SELECT DISTINCT a.account_id, a.channel_id, br.replica_msg_id
                          FROM blob_replicas br
-                         JOIN accounts a ON a.account_id = br.account_id
+                         JOIN accounts a
+                           ON a.account_id = br.account_id
+                           OR (br.channel_id != 0 AND a.channel_id = br.channel_id)
                          WHERE br.blob_id = ?1 AND br.replica_msg_id > 0",
                     )
                     .map_err(map_sql_err)?;

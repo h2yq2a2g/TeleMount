@@ -296,6 +296,21 @@ impl StorageEngine {
         self.trash.delete_node(node_id)
     }
 
+    /// Deletes a node originating from a local CfApi/Explorer delete or move-out-of-sync-root,
+    /// without firing `RemoteChangeEvent::{Soft,Hard}Deleted` back into CfApi.
+    pub fn delete_node_local(&self, node_id: NodeId) -> Result<DeleteOutcome> {
+        self.trash.delete_node_local(node_id)
+    }
+
+    /// Deletes a node with an explicit `emit_remote_hook` flag.
+    pub fn delete_node_with_hook(
+        &self,
+        node_id: NodeId,
+        emit_remote_hook: bool,
+    ) -> Result<DeleteOutcome> {
+        self.trash.delete_node_with_hook(node_id, emit_remote_hook)
+    }
+
     pub fn list_trash(&self) -> Result<Vec<tm_core::TrashEntry>> {
         self.trash.list_trash()
     }
@@ -306,6 +321,14 @@ impl StorageEngine {
 
     pub fn hard_delete(&self, node_id: NodeId) -> Result<OrphanPurgeResult> {
         self.trash.hard_delete(node_id)
+    }
+
+    pub fn hard_delete_with_hook(
+        &self,
+        node_id: NodeId,
+        emit_remote_hook: bool,
+    ) -> Result<OrphanPurgeResult> {
+        self.trash.hard_delete_with_hook(node_id, emit_remote_hook)
     }
 
     pub fn empty_trash(&self) -> Result<EmptyTrashResult> {
@@ -359,7 +382,8 @@ impl StorageEngine {
     }
 
     pub async fn create_checkpoint_snapshot(&self) -> Result<BackupSnapshotInfo> {
-        // Flush sealed packs and outbox first so the snapshot captures committed uploads.
+        // Flush sealed packs and outbox first, then pull remote ops so `watermark_msg_id`
+        // advances past our pushed OpLog (and any concurrent remote ops) BEFORE exporting.
         if self.tg_pool.primary().is_some() {
             if let Err(err) = self.flush_packs(true).await {
                 warn!(error = %err, "pack flush before snapshot failed; exporting committed blobs only");
@@ -367,6 +391,7 @@ impl StorageEngine {
             if let Err(err) = self.sync.push_outbox().await {
                 warn!(error = %err, "outbox push before snapshot failed");
             }
+            self.sync.pull_remote_ops().await?;
         }
         let info = self.sync.create_checkpoint_snapshot().await?;
         if let Err(err) = self.mirror.mirror_snapshot_msg(info.tg_msg_id).await {
@@ -417,24 +442,34 @@ impl StorageEngine {
     }
 
     pub async fn clean_orphans(&self) -> Result<OrphanReport> {
+        let mut scan_remote_channel = true;
         if self.tg_pool.primary().is_some()
             && self.inflight_uploads.load(Ordering::Acquire) == 0
             && let Err(err) = self.sync.pull_remote_ops().await
         {
             warn!(error = %err, "pull_remote_ops before clean_orphans failed; skipping remote orphan scan");
-            return self.maintenance.clean_orphans_with_grace(u64::MAX).await;
+            scan_remote_channel = false;
         }
-        self.maintenance.clean_orphans().await
+        self.maintenance
+            .clean_orphans_inner(
+                crate::maintenance::DEFAULT_ORPHAN_GRACE_SECS,
+                scan_remote_channel,
+            )
+            .await
     }
 
     pub async fn clean_orphans_with_grace(&self, grace_secs: u64) -> Result<OrphanReport> {
+        let mut scan_remote_channel = true;
         if self.tg_pool.primary().is_some()
             && self.inflight_uploads.load(Ordering::Acquire) == 0
             && let Err(err) = self.sync.pull_remote_ops().await
         {
-            warn!(error = %err, "pull_remote_ops before clean_orphans failed");
+            warn!(error = %err, "pull_remote_ops before clean_orphans failed; skipping remote orphan scan");
+            scan_remote_channel = false;
         }
-        self.maintenance.clean_orphans_with_grace(grace_secs).await
+        self.maintenance
+            .clean_orphans_inner(grace_secs, scan_remote_channel)
+            .await
     }
 
     pub async fn verify_vault(&self) -> Result<VerifyReport> {
@@ -534,14 +569,24 @@ impl StorageEngine {
                 if let Err(err) = engine.flush_packs(false).await {
                     warn!(error = %err, "background pack flush failed");
                 }
-                if let Err(err) = engine.sync.push_outbox().await {
-                    warn!(error = %err, "background outbox push failed");
-                }
+                let outbox_ok = match engine.sync.push_outbox().await {
+                    Ok(_) => true,
+                    Err(err) => {
+                        warn!(error = %err, "background outbox push failed");
+                        false
+                    }
+                };
                 if let Err(err) = engine.mirror.sync_all_mirrors().await {
                     warn!(error = %err, "background mirror sync failed");
                 }
-                if let Err(err) = engine.maintenance.flush_pending_deletes().await {
-                    warn!(error = %err, "background delete flush failed");
+                // Only flush pending Telegram deletes when outbox push succeeded so peers
+                // always receive `RelocatePackExtents` / delete OpLogs before blobs vanish.
+                if outbox_ok {
+                    if let Err(err) = engine.maintenance.flush_pending_deletes().await {
+                        warn!(error = %err, "background delete flush failed");
+                    }
+                } else {
+                    warn!("skipping background delete flush because outbox push failed");
                 }
                 let run_retention = last_retention_at
                     .map(|t| t.elapsed() >= retention_interval)
@@ -572,18 +617,29 @@ impl StorageEngine {
             {
                 warn!("shutdown pack flush timed out");
             }
-            if tokio::time::timeout(SHUTDOWN_PHASE_TIMEOUT, self.sync.push_outbox())
-                .await
-                .is_err()
-            {
-                warn!("shutdown outbox push timed out");
-            }
-            if tokio::time::timeout(
+            let outbox_ok = match tokio::time::timeout(
                 SHUTDOWN_PHASE_TIMEOUT,
-                self.maintenance.flush_pending_deletes(),
+                self.sync.push_outbox(),
             )
             .await
-            .is_err()
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(err)) => {
+                    warn!(error = %err, "shutdown outbox push failed");
+                    false
+                }
+                Err(_) => {
+                    warn!("shutdown outbox push timed out");
+                    false
+                }
+            };
+            if outbox_ok
+                && tokio::time::timeout(
+                    SHUTDOWN_PHASE_TIMEOUT,
+                    self.maintenance.flush_pending_deletes(),
+                )
+                .await
+                .is_err()
             {
                 warn!("shutdown delete flush timed out");
             }

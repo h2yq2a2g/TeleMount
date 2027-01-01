@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     extractErrorMessage,
     fmt,
@@ -40,9 +40,13 @@
 
   let {
     lang,
+    connectedAccounts = 0,
+    primaryConnected = false,
     onRefreshDashboard,
   }: {
     lang: Language;
+    connectedAccounts?: number;
+    primaryConnected?: boolean;
     onRefreshDashboard: () => Promise<void>;
   } = $props();
 
@@ -51,7 +55,12 @@
   let accounts = $state<AccountSummary[]>([]);
   let mirror = $state<MirrorStatus | null>(null);
   let snapshots = $state<BackupSnapshotInfo[]>([]);
+  let snapshotsLoading = $state(false);
+  let snapshotsError = $state<string | null>(null);
   let loading = $state(false);
+  let initialLoaded = $state(false);
+  let lastConnectivityKey = '';
+  let disposed = false;
 
   // Modals
   let addBackupOpen = $state(false);
@@ -73,9 +82,16 @@
 
   const primaryEntry = $derived(mirror?.accounts.find((a) => a.role === 'primary') ?? null);
   const backupEntries = $derived(mirror?.accounts.filter((a) => a.role === 'backup') ?? []);
+  const backupCards = $derived(
+    backupEntries.map((entry) => ({
+      entry,
+      meta: accounts.find((a) => a.accountId === entry.accountId) ?? null,
+    })),
+  );
   const primaryAccountMeta = $derived(
     accounts.find((a) => a.accountId === primaryEntry?.accountId) ?? null,
   );
+  const connectivityKey = $derived(`${connectedAccounts}:${primaryConnected}`);
 
   function mirrorTotal(entry: AccountMirrorEntry): number {
     return mirror?.totalLiveBlobs ?? entry.replicatedBlobs + entry.pendingBlobs;
@@ -86,26 +102,66 @@
     return Math.min(100, Math.round((entry.replicatedBlobs / total) * 100));
   }
 
-  onMount(async () => {
-    await refreshAll();
+  $effect(() => {
+    const key = connectivityKey;
+    if (!initialLoaded) return;
+    if (key === lastConnectivityKey) return;
+    lastConnectivityKey = key;
+    void listAccounts()
+      .then((accs) => {
+        if (!disposed) accounts = accs;
+      })
+      .catch(() => {});
   });
+
+  onMount(async () => {
+    lastConnectivityKey = connectivityKey;
+    await refreshAll();
+    if (!disposed) initialLoaded = true;
+  });
+
+  onDestroy(() => {
+    disposed = true;
+  });
+
+  async function refreshSnapshots() {
+    snapshotsLoading = true;
+    snapshotsError = null;
+    try {
+      const snaps = await listChannelSnapshots(null);
+      if (!disposed) {
+        snapshots = snaps;
+      }
+    } catch (err) {
+      if (!disposed) {
+        snapshotsError = extractErrorMessage(err);
+      }
+    } finally {
+      if (!disposed) snapshotsLoading = false;
+    }
+  }
 
   async function refreshAll() {
     loading = true;
     try {
-      const [accs, mir, snaps] = await Promise.all([
-        listAccounts(),
-        getMirrorStatus(),
-        listChannelSnapshots(null),
-      ]);
-      accounts = accs;
-      mirror = mir;
-      snapshots = snaps;
-    } catch (err) {
-      pushToast(extractErrorMessage(err), 'error');
+      // Load local SQLite account & mirror state independently from live Telegram snapshot RPCs
+      // so Primary offline/banned NEVER hides accounts or blocks Promote to Primary!
+      const [accsRes, mirRes] = await Promise.allSettled([listAccounts(), getMirrorStatus()]);
+      if (disposed) return;
+      if (accsRes.status === 'fulfilled') {
+        accounts = accsRes.value;
+      } else {
+        pushToast(extractErrorMessage(accsRes.reason), 'error');
+      }
+      if (mirRes.status === 'fulfilled') {
+        mirror = mirRes.value;
+      } else {
+        pushToast(extractErrorMessage(mirRes.reason), 'error');
+      }
     } finally {
-      loading = false;
+      if (!disposed) loading = false;
     }
+    await refreshSnapshots();
   }
 
   async function handleSyncAllMirrors() {
@@ -158,7 +214,7 @@
     try {
       const snap = await createBackupSnapshot();
       pushToast(fmt(t.accounts.backupCreated, { file: snap.fileName }), 'success');
-      snapshots = await listChannelSnapshots(null);
+      await refreshSnapshots();
       await onRefreshDashboard();
     } catch (err) {
       pushToast(extractErrorMessage(err), 'error');
@@ -330,6 +386,11 @@
           </span>
         </div>
       </div>
+      {#if primaryEntry.lastError}
+        <div class="rounded-lg border border-amber-400/50 bg-amber-50/70 dark:bg-amber-950/35 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 break-words">
+          {fmt(t.accounts.mirrorLastError, { error: primaryEntry.lastError })}
+        </div>
+      {/if}
     {/if}
   </section>
 
@@ -346,7 +407,7 @@
       </div>
     {:else}
       <div class="space-y-2.5">
-        {#each backupEntries as entry (entry.accountId)}
+        {#each backupCards as { entry, meta } (entry.accountId)}
           <div class="tm-subtle rounded-xl p-4 space-y-2.5">
             <div class="flex items-start justify-between gap-3 flex-wrap">
               <div class="min-w-0">
@@ -358,9 +419,23 @@
                   >
                     {t.accounts.roleBackup}
                   </span>
+                  <span
+                    class="inline-flex items-center gap-1.5 text-xs font-medium {meta?.connected
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'}"
+                  >
+                    <span
+                      class="w-1.5 h-1.5 rounded-full {meta?.connected ? 'bg-emerald-500' : 'bg-rose-500'}"
+                    ></span>
+                    {meta?.connected ? t.sidebar.online : t.sidebar.offline}
+                  </span>
                 </div>
                 <div class="text-xs mt-0.5" style="color: var(--tm-text-muted);">
-                  {entry.channelTitle} • {formatRelativeTime(entry.lastMirroredAt, lang)}
+                  {entry.channelTitle}
+                  {#if meta?.phoneHint}
+                    • {meta.phoneHint}
+                  {/if}
+                  • {formatRelativeTime(entry.lastMirroredAt, lang)}
                 </div>
               </div>
               <div class="flex items-center gap-2">
@@ -410,6 +485,11 @@
                   {/if}
                 </span>
               </div>
+              {#if entry.lastError}
+                <div class="mt-1.5 rounded-lg border border-rose-300/60 bg-rose-50/70 dark:border-rose-800/70 dark:bg-rose-950/40 px-2.5 py-1.5 text-xs text-rose-800 dark:text-rose-200 break-words">
+                  {fmt(t.accounts.mirrorLastError, { error: entry.lastError })}
+                </div>
+              {/if}
             </div>
           </div>
         {/each}
@@ -435,7 +515,29 @@
       </button>
     </div>
 
-    {#if snapshots.length === 0}
+    {#if snapshotsError}
+      <div class="p-4 flex items-center justify-between gap-3 flex-wrap border-b bg-amber-50/60 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
+        <div class="flex items-start gap-2 min-w-0">
+          <Icon name="warning" size={14} class="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span class="break-words">{fmt(t.accounts.snapshotsLoadError, { error: snapshotsError })}</span>
+        </div>
+        <button
+          type="button"
+          class="tm-btn tm-btn-secondary !py-1 !px-2.5 text-xs shrink-0"
+          disabled={snapshotsLoading}
+          onclick={() => void refreshSnapshots()}
+        >
+          <Icon name="refresh" size={12} class={snapshotsLoading ? 'animate-spin' : ''} />
+          <span>{t.common.retry}</span>
+        </button>
+      </div>
+    {/if}
+
+    {#if snapshotsLoading && snapshots.length === 0}
+      <div class="p-6 text-center text-xs" style="color: var(--tm-text-muted);">
+        {t.common.loading}
+      </div>
+    {:else if snapshots.length === 0}
       <div class="p-6 text-center text-xs" style="color: var(--tm-text-muted);">
         {t.accounts.noSnapshots}
       </div>

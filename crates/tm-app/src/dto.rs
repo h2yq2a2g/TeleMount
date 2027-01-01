@@ -89,9 +89,13 @@ pub struct TgAuthStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
     pub channel_id: i64,
-    pub access_hash: i64,
+    /// Decimal string representation of Telegram's signed 64-bit `access_hash`
+    /// to avoid IEEE-754 f64 precision loss (> 2^53) across JSON IPC.
+    pub access_hash: String,
     pub title: String,
     pub is_private: bool,
+    pub is_megagroup: bool,
+    pub can_post: bool,
     pub has_snapshot: bool,
 }
 

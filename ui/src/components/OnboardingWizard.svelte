@@ -68,6 +68,7 @@
   let passphraseTouched = $state(false);
   let snapshots = $state<BackupSnapshotInfo[]>([]);
   let snapshotsLoading = $state(false);
+  let snapshotsError = $state<string | null>(null);
   let selectedSnapshotMsgId = $state<number | null>(null);
   let passphrase = $state('');
   let restorePassphrase = $state('');
@@ -228,13 +229,10 @@
         return;
       }
       const dataReqId = ++dataDirCheckReqId;
-      const checkData = await validateStoragePath(dataTrimmed);
+      const checkData = await validateStoragePath(dataTrimmed).catch(() => null);
       if (destroyed) return;
       if (dataReqId === dataDirCheckReqId) dataDirCheck = checkData;
-      if (!checkData.valid) {
-        storageError = checkData.message ?? t.onboarding.storage.pickNtfsFirst;
-        return;
-      }
+      // Only `syncRoot` requires NTFS for Windows CfApi; `dataDir` may reside on any writable volume.
       const safeGib = sanitizeCacheGib(cacheLimitGib);
       cacheLimitGib = safeGib;
       await saveStorageConfig({
@@ -255,6 +253,7 @@
   async function loadSnapshots() {
     const reqId = ++snapshotReqId;
     snapshotsLoading = true;
+    snapshotsError = null;
     try {
       const list = await listChannelSnapshots(null);
       if (destroyed || reqId !== snapshotReqId) return;
@@ -268,9 +267,10 @@
           await handleGenerateKey(true, reqId);
         }
       }
-    } catch {
+    } catch (err) {
       if (destroyed || reqId !== snapshotReqId) return;
       snapshots = [];
+      snapshotsError = extractErrorMessage(err);
       if (!passphrase && !passphraseTouched) {
         await handleGenerateKey(true, reqId);
       }
@@ -683,10 +683,20 @@
 
         <TelegramAuthFlow {lang} role="primary" onComplete={handleTelegramDone} />
 
-        <div class="flex justify-start pt-2 border-t">
+        <div class="flex items-center justify-between pt-2 border-t">
           <button type="button" class="tm-btn tm-btn-ghost" onclick={() => (step = 'storage')}>
             {t.common.back}
           </button>
+          {#if telegramConnected}
+            <button
+              type="button"
+              class="tm-btn tm-btn-primary !px-5"
+              onclick={() => void handleTelegramDone()}
+            >
+              <span>{t.common.next}</span>
+              <Icon name="chevronRight" size={14} />
+            </button>
+          {/if}
         </div>
       {:else}
         <div>
@@ -700,6 +710,24 @@
           <div class="rounded-xl border px-3.5 py-2.5 flex items-center gap-2 text-xs tm-subtle" style="color: var(--tm-text-muted);">
             <Icon name="refresh" size={13} class="animate-spin" />
             <span>{t.onboarding.vault.loadingSnapshots}</span>
+          </div>
+        {:else if snapshotsError}
+          <div class="rounded-xl border border-amber-400/50 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+            <div class="flex items-start gap-2 min-w-0">
+              <Icon name="warning" size={15} class="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div class="min-w-0">
+                <div class="font-semibold">{t.onboarding.vault.snapshotsErrorTitle}</div>
+                <div class="break-words opacity-90">{snapshotsError}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="tm-btn tm-btn-secondary !py-1 !px-2.5 text-xs shrink-0"
+              onclick={() => void loadSnapshots()}
+            >
+              <Icon name="refresh" size={12} />
+              <span>{t.common.retry}</span>
+            </button>
           </div>
         {:else if snapshots.length > 0}
           <div class="rounded-xl border border-sky-500/35 bg-sky-500/8 px-3.5 py-2.5 flex items-start gap-2.5 text-xs">
@@ -874,6 +902,7 @@
             onclick={() => {
               snapshotReqId += 1;
               snapshotsLoading = false;
+              snapshotsError = null;
               step = 'telegram';
             }}
           >

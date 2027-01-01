@@ -117,7 +117,8 @@ impl VaultReader {
                         }
                         Err(TmError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
                             if let Some(refreshed) = self.db.get_blob(ext.blob_id)?
-                                && refreshed.is_uploaded()
+                                && (refreshed.is_uploaded()
+                                    || !self.db.list_blob_replicas(blob.blob_id)?.is_empty())
                             {
                                 blob = refreshed;
                                 fell_through_to_remote = true;
@@ -131,7 +132,8 @@ impl VaultReader {
                         Err(err) => return Err(err),
                     }
                 } else if let Some(refreshed) = self.db.get_blob(ext.blob_id)?
-                    && refreshed.is_uploaded()
+                    && (refreshed.is_uploaded()
+                        || !self.db.list_blob_replicas(blob.blob_id)?.is_empty())
                 {
                     blob = refreshed;
                     fell_through_to_remote = true;
@@ -190,8 +192,9 @@ impl VaultReader {
         }
         let mut last_err: Option<TmError> = None;
 
-        // 1. Try Primary account first.
-        if let Some((primary_id, primary_transport)) = self.tg_pool.primary()
+        // 1. Try Primary account first (only when this blob has primary coordinates).
+        if blob.is_uploaded()
+            && let Some((primary_id, primary_transport)) = self.tg_pool.primary()
             && let Some(primary_acc) = self.db.get_account(primary_id)?
             && primary_acc.enabled
         {

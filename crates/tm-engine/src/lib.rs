@@ -30,7 +30,7 @@ pub use activity::{ActivityLog, DEFAULT_ACTIVITY_CAPACITY, DEFAULT_COALESCE_WIND
 pub use engine::StorageEngine;
 pub use maintenance::MaintenanceWorker;
 pub use mirror::{MirrorWorker, PromoteOutcome};
-pub use packer::{PackCompactor, PackManager, PackedEntry};
+pub use packer::{PackCompactor, PackManager, PackPinGuard, PackedEntry};
 pub use reader::VaultReader;
 pub use session_bridge::DbSessionPersistence;
 pub use sync::{

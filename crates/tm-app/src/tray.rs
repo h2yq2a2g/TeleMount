@@ -1,6 +1,7 @@
 //! System Tray icon and dynamic EN/VI context menu.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -34,11 +35,15 @@ struct TrayLabels {
     quit: &'static str,
 }
 
-fn labels_for(lang: Language, active: bool, paused: bool) -> TrayLabels {
+fn labels_for(lang: Language, active: bool, booting: bool, paused: bool) -> TrayLabels {
     match lang {
         Language::En => TrayLabels {
             status: if !active {
-                "Status: Setup required"
+                if booting {
+                    "Status: Starting…"
+                } else {
+                    "Status: Setup required"
+                }
             } else if paused {
                 "Status: Sync paused"
             } else {
@@ -54,7 +59,11 @@ fn labels_for(lang: Language, active: bool, paused: bool) -> TrayLabels {
         },
         Language::Vi => TrayLabels {
             status: if !active {
-                "Trạng thái: Cần thiết lập"
+                if booting {
+                    "Trạng thái: Đang khởi động…"
+                } else {
+                    "Trạng thái: Cần thiết lập"
+                }
             } else if paused {
                 "Trạng thái: Đã tạm dừng"
             } else {
@@ -72,17 +81,12 @@ fn labels_for(lang: Language, active: bool, paused: bool) -> TrayLabels {
 }
 
 pub fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
-    let lang = state
-        .open_or_get_db()
-        .ok()
-        .flatten()
-        .and_then(|db| db.load_local_config().ok().flatten())
-        .map(|c| c.language)
-        .unwrap_or(Language::En);
+    let lang = state.effective_language();
     let active_rt = state.active_runtime();
+    let booting = active_rt.is_none() && state.is_booting();
     let paused = active_rt.as_ref().is_some_and(|rt| rt.engine.is_paused());
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-    let l = labels_for(lang, active_rt.is_some(), paused);
+    let l = labels_for(lang, active_rt.is_some(), booting, paused);
 
     let status_item = MenuItem::with_id(app, "status", l.status, false, None::<&str>)?;
     let open_item = MenuItem::with_id(app, MENU_OPEN, l.open, true, None::<&str>)?;
@@ -177,6 +181,7 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
                 MENU_SYNC_NOW => {
                     if let Some(rt) = state.active_runtime() {
                         tauri::async_runtime::spawn(async move {
+                            rt.retry_dirty_nodes().await;
                             let _ = rt.engine.sync_now().await;
                             let _ = rt.local_sync.reconcile_now().await;
                         });
@@ -187,11 +192,16 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
                         if rt.engine.is_paused() {
                             let _ = rt.engine.resume_sync();
                             rt.local_sync.resume();
+                            let rt_retry = Arc::clone(&rt);
+                            tauri::async_runtime::spawn(async move {
+                                rt_retry.retry_dirty_nodes().await;
+                            });
                         } else {
                             let _ = rt.engine.pause_sync();
                             rt.local_sync.pause();
                         }
                         refresh_tray_menu(app, &state);
+                        crate::state::emit_dashboard_event(Some(app), &rt.engine, &rt.cf_handle);
                     }
                 }
                 MENU_AUTOSTART => {
@@ -234,6 +244,10 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
                     });
                 }
                 MENU_QUIT => {
+                    // Ignore duplicate Quit clicks so a second click cannot exit mid-flush/checkpoint.
+                    if state.quitting.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
                     let app_clone = app.clone();
                     let state_clone = Arc::clone(&state);
                     tauri::async_runtime::spawn(async move {

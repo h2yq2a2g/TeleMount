@@ -1,6 +1,7 @@
 //! Destroy-on-close WebView2 window management and throttled event broadcasting.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -14,8 +15,46 @@ pub const EVENT_DASHBOARD: &str = "tm:dashboard";
 pub const EVENT_CONFLICT: &str = "tm:conflict";
 pub const EVENT_UPDATE: &str = "tm:update";
 
+static WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+
+struct WindowCreatingGuard;
+
+impl Drop for WindowCreatingGuard {
+    fn drop(&mut self) {
+        WINDOW_CREATING.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_auth_session_cleanup(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        let state_clone = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            state_clone.cleanup_auth_sessions().await;
+        });
+    }
+}
+
 /// Focuses the existing main window or creates a fresh WebView2 window on demand.
+///
+/// Guarded by an `AtomicBool` RAII drop-guard so rapid tray double-clicks or concurrent
+/// single-instance wakeups cannot invoke `WebviewWindowBuilder::build()` twice for `"main"`.
 pub fn show_or_create_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+
+    if WINDOW_CREATING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = WindowCreatingGuard;
+
+    // Re-check after acquiring guard in case another caller just finished building `"main"`.
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = win.unminimize();
         let _ = win.show();
@@ -32,19 +71,34 @@ pub fn show_or_create_main_window(app: &AppHandle) {
     {
         Ok(win) => {
             let win_clone = win.clone();
-            win.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    // Destroy WebView2 completely when closing to tray so RAM drops back to ~15-25 MB.
+            let app_clone = app.clone();
+            win.on_window_event(move |event| match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    // Destroy WebView2 completely when closing to tray so RAM drops back to ~15-25 MB,
+                    // and drain any abandoned Telegram auth sessions whose Svelte `onDestroy` won't run.
                     api.prevent_close();
+                    spawn_auth_session_cleanup(&app_clone);
                     if let Err(err) = win_clone.destroy() {
                         warn!(error = %err, "failed to destroy main WebView2 window on close");
+                        crate::append_startup_log(
+                            "WARN",
+                            &format!("failed to destroy main WebView2 window on close: {err}"),
+                        );
                     }
                 }
+                WindowEvent::Destroyed => {
+                    spawn_auth_session_cleanup(&app_clone);
+                }
+                _ => {}
             });
             let _ = win.set_focus();
         }
         Err(err) => {
             warn!(error = %err, "failed to create main WebView2 window");
+            crate::append_startup_log(
+                "ERROR",
+                &format!("failed to create main WebView2 window: {err}"),
+            );
         }
     }
 }

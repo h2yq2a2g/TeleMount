@@ -14,16 +14,17 @@ use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::RandomState;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use grammers_client::client::{LoginToken, PasswordToken};
+use grammers_client::client::PasswordToken;
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{ConnectionParams, InvocationError, NoRetries, SenderPool};
+use grammers_mtsender::{ConnectionParams, InvocationError, NoRetries, SenderPool, SenderPoolHandle};
 use grammers_session::Session;
-use grammers_session::types::{ChannelKind, PeerAuth, PeerInfo};
+use grammers_session::types::{ChannelKind, PeerAuth, PeerInfo, UpdateState, UpdatesState};
+use grammers_session::updates::UpdatesLike;
 use grammers_tl_types as tl;
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -35,8 +36,8 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{
-    file_migrate_dc_id, flood_wait_seconds, is_file_ref_expired, is_transient_rpc_error,
-    is_unauthorized, map_invocation_error, map_sign_in_error,
+    file_migrate_dc_id, flood_wait_seconds, is_file_location_refreshable, is_transient_rpc_error,
+    is_unauthorized, map_invocation_error, map_sign_in_error, migrate_dc_id,
 };
 use crate::md5::Md5;
 use crate::proxy::{ProxyScheme, validate_proxy_url, validate_socks5_credentials};
@@ -55,12 +56,15 @@ use crate::types::{
 const MAX_FILE_REF_REFRESH_RETRIES: usize = 2;
 const MAX_FOREIGN_DC_AUTH_RETRIES: usize = 2;
 const MAX_FILE_MIGRATE_RETRIES: usize = 4;
+const MAX_HOME_MIGRATE_RETRIES: usize = 4;
 const MAX_QR_MIGRATE_RETRIES: usize = 4;
 const MAX_FLOOD_WAIT_RETRIES: usize = 6;
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const HISTORY_PAGE_SIZE: i32 = 100;
+const MAX_HISTORY_PAGES: usize = 5_000;
 const DIALOGS_PAGE_SIZE: i32 = 100;
+const MAX_DIALOGS_PAGES_PER_FOLDER: usize = 100;
 
 /// Configuration for connecting a [`GrammersTransport`] instance.
 #[derive(Clone)]
@@ -120,13 +124,71 @@ impl Drop for GrammersConfig {
     }
 }
 
-struct PendingAuth {
-    login_token: Option<LoginToken>,
-    password_token: Option<PasswordToken>,
-    password_required: bool,
+struct PhoneLoginToken {
+    phone: String,
+    phone_code_hash: String,
 }
 
-type FileRefCache = Arc<Mutex<HashMap<(i64, i64), Vec<u8>>>>;
+struct PendingAuth {
+    login_token: Option<PhoneLoginToken>,
+    pre_authorized_user: Option<AuthUserInfo>,
+    password_token: Option<PasswordToken>,
+    password_required: bool,
+    qr_token: Option<QrLoginToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedDocCoords {
+    file_id: i64,
+    access_hash: i64,
+    dc_id: i32,
+    file_ref: Vec<u8>,
+}
+
+type DocCoordsCache = Arc<Mutex<HashMap<(i64, i64), CachedDocCoords>>>;
+
+#[derive(Debug, Default)]
+struct ForeignDcAuthEpochs {
+    epochs: HashMap<(i32, i32), u64>,
+}
+
+impl ForeignDcAuthEpochs {
+    fn current_epoch(&self, home_dc: i32, target_dc: i32) -> u64 {
+        self.epochs.get(&(home_dc, target_dc)).copied().unwrap_or(0)
+    }
+
+    fn already_refreshed(&self, home_dc: i32, target_dc: i32, observed_epoch: u64) -> bool {
+        self.current_epoch(home_dc, target_dc) > observed_epoch
+    }
+
+    fn record_completed(&mut self, home_dc: i32, target_dc: i32) -> u64 {
+        let entry = self.epochs.entry((home_dc, target_dc)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn clear(&mut self) {
+        self.epochs.clear();
+    }
+}
+
+enum RawInvokeError {
+    Invocation(InvocationError),
+    Tm(TmError),
+}
+
+impl RawInvokeError {
+    fn is_rpc(&self, name: &str) -> bool {
+        matches!(self, Self::Invocation(err) if err.is(name))
+    }
+
+    fn into_tm_error(self) -> TmError {
+        match self {
+            Self::Invocation(err) => map_invocation_error(err),
+            Self::Tm(err) => err,
+        }
+    }
+}
 
 /// Live Telegram MTProto transport backed by `grammers` 0.12.0.
 pub struct GrammersTransport {
@@ -135,16 +197,22 @@ pub struct GrammersTransport {
     api_hash: Zeroizing<String>,
     flood_wait_max_secs: u64,
     session: Arc<PersistedSession>,
+    sender_handle: SenderPoolHandle,
     client: Client,
     runner_task: AsyncMutex<Option<JoinHandle<()>>>,
+    updates_task: AsyncMutex<Option<JoinHandle<()>>>,
+    qr_update_ready: Arc<AtomicBool>,
     state: Arc<Mutex<ConnectionState>>,
     up_limiter: RateLimiter,
     down_limiter: RateLimiter,
     tracker: TransferTracker,
     auth_pending: AsyncMutex<PendingAuth>,
-    /// In-memory cache of refreshed `(channel_id, msg_id) -> file_ref` bytes.
-    file_ref_cache: FileRefCache,
-    auth_copied_dcs: AsyncMutex<Vec<i32>>,
+    /// In-memory cache of refreshed `(channel_id, msg_id) -> (file_id, access_hash, dc_id, file_ref)`.
+    doc_coords_cache: DocCoordsCache,
+    /// Per-`(home_dc, target_dc)` foreign-DC auth copy epochs for coalescing concurrent refreshes.
+    auth_dc_epochs: Mutex<ForeignDcAuthEpochs>,
+    /// Serializes foreign-DC `ExportAuthorization`/`ImportAuthorization` exchanges.
+    auth_copied_dcs: AsyncMutex<()>,
 }
 
 impl GrammersTransport {
@@ -183,10 +251,19 @@ impl GrammersTransport {
         };
 
         let pool = SenderPool::with_configuration(Arc::clone(&session), config.api_id, params);
+        let sender_handle = pool.handle.thin.clone();
         let client = Client::new(pool.handle);
         let runner_task = tokio::spawn(pool.runner.run());
-        // Drop unused updates receiver unless a dedicated realtime sync listener is attached.
-        drop(pool.updates);
+        let qr_update_ready = Arc::new(AtomicBool::new(false));
+        let updates_flag = Arc::clone(&qr_update_ready);
+        let mut updates_rx = pool.updates;
+        let updates_task = tokio::spawn(async move {
+            while let Some(update) = updates_rx.recv().await {
+                if updates_like_has_login_token(&update) {
+                    updates_flag.store(true, Ordering::Release);
+                }
+            }
+        });
 
         Ok(Self {
             account_id: config.account_id,
@@ -194,19 +271,25 @@ impl GrammersTransport {
             api_hash,
             flood_wait_max_secs: config.flood_wait_auto_sleep_max_secs,
             session,
+            sender_handle,
             client,
             runner_task: AsyncMutex::new(Some(runner_task)),
+            updates_task: AsyncMutex::new(Some(updates_task)),
+            qr_update_ready,
             state: Arc::new(Mutex::new(ConnectionState::Connecting)),
             up_limiter: RateLimiter::new_kbps(config.up_limit_kbps),
             down_limiter: RateLimiter::new_kbps(config.down_limit_kbps),
             tracker: TransferTracker::new(),
             auth_pending: AsyncMutex::new(PendingAuth {
                 login_token: None,
+                pre_authorized_user: None,
                 password_token: None,
                 password_required: false,
+                qr_token: None,
             }),
-            file_ref_cache: Arc::new(Mutex::new(HashMap::new())),
-            auth_copied_dcs: AsyncMutex::new(Vec::new()),
+            doc_coords_cache: Arc::new(Mutex::new(HashMap::new())),
+            auth_dc_epochs: Mutex::new(ForeignDcAuthEpochs::default()),
+            auth_copied_dcs: AsyncMutex::new(()),
         })
     }
 
@@ -219,17 +302,26 @@ impl GrammersTransport {
         self.session.export_bytes()
     }
 
+    /// Explicitly flushes the current in-memory session snapshot to `SessionPersistence`.
+    pub fn flush_session(&self) -> Result<()> {
+        self.session.flush()
+    }
+
     /// Returns the authenticated Telegram user profile if currently signed in.
     pub async fn current_user(&self) -> Result<Option<AuthUserInfo>> {
-        match self.invoke_home("users.getUsers", &tl::functions::users::GetUsers {
-            id: vec![tl::enums::InputUser::UserSelf],
-        })
-        .await
+        match self
+            .invoke_home_idempotent(
+                "users.getUsers",
+                &tl::functions::users::GetUsers {
+                    id: vec![tl::enums::InputUser::UserSelf],
+                },
+            )
+            .await
         {
             Ok(users) => {
                 for user in users {
                     if let tl::enums::User::User(u) = user {
-                        self.set_state(ConnectionState::Connected);
+                        self.update_state(set_state_if_not_disconnected(ConnectionState::Connected));
                         return Ok(Some(AuthUserInfo {
                             user_id: u.id,
                             first_name: u.first_name.unwrap_or_default(),
@@ -242,7 +334,7 @@ impl GrammersTransport {
                 Ok(None)
             }
             Err(TmError::AuthRequired(_)) => {
-                self.set_state(ConnectionState::Unauthorized);
+                self.update_state(set_state_if_not_disconnected(ConnectionState::Unauthorized));
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -251,6 +343,11 @@ impl GrammersTransport {
 
     /// Starts a Telegram QR login flow using raw TL `auth.exportLoginToken`.
     pub async fn start_qr_login(&self) -> Result<QrLoginToken> {
+        {
+            let mut pending = self.auth_pending.lock().await;
+            pending.qr_token = None;
+        }
+        self.qr_update_ready.store(false, Ordering::Release);
         match self.poll_qr_login().await? {
             QrPollResult::Pending(qr) => Ok(qr),
             QrPollResult::PasswordRequired { .. } => Err(TmError::AuthRequired(
@@ -263,21 +360,42 @@ impl GrammersTransport {
         }
     }
 
-    /// Polls `auth.exportLoginToken` (handling `LoginTokenMigrateTo`, `LoginTokenSuccess`,
-    /// and `SESSION_PASSWORD_NEEDED` transitions into 2FA).
+    /// Polls QR login status, caching the active token and only invoking `auth.exportLoginToken`
+    /// when no cached token exists, when `Update::LoginToken` arrived via `pool.updates`, or
+    /// when the cached token has reached/passed expiry.
     pub async fn poll_qr_login(&self) -> Result<QrPollResult> {
+        let now = unix_now_secs();
+        let cached = self.auth_pending.lock().await.qr_token.clone();
+        let update_ready = self.qr_update_ready.swap(false, Ordering::AcqRel);
+
+        if !qr_poll_needs_rpc(cached.as_ref(), update_ready, now)
+            && let Some(tok) = cached
+        {
+            return Ok(QrPollResult::Pending(tok));
+        }
+
         let req = tl::functions::auth::ExportLoginToken {
             api_id: self.api_id,
             api_hash: self.api_hash.as_str().to_string(),
             except_ids: Vec::new(),
         };
 
-        let token_resp = match self.client.invoke(&req).await {
+        let token_resp = match self
+            .invoke_home_raw("auth.exportLoginToken", &req, true)
+            .await
+        {
             Ok(resp) => resp,
-            Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
+            Err(err) if err.is_rpc("SESSION_PASSWORD_NEEDED") => {
+                self.clear_qr_cache().await;
                 return self.prepare_2fa_prompt().await;
             }
-            Err(err) => return Err(map_invocation_error(err)),
+            Err(err) => {
+                if update_ready {
+                    // Restore update flag so the next poll retries immediately instead of waiting for expiry.
+                    self.qr_update_ready.store(true, Ordering::Release);
+                }
+                return Err(err.into_tm_error());
+            }
         };
 
         self.handle_qr_login_response(token_resp).await
@@ -287,20 +405,29 @@ impl GrammersTransport {
     /// token expiry, and `SESSION_PASSWORD_NEEDED` transitions into 2FA).
     pub async fn import_qr_token(&self, token: &[u8]) -> Result<QrPollResult> {
         let resp = match self
-            .client
-            .invoke(&tl::functions::auth::ImportLoginToken {
-                token: token.to_vec(),
-            })
+            .invoke_home_raw(
+                "auth.importLoginToken",
+                &tl::functions::auth::ImportLoginToken {
+                    token: token.to_vec(),
+                },
+                true,
+            )
             .await
         {
             Ok(r) => r,
-            Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
+            Err(err) if err.is_rpc("SESSION_PASSWORD_NEEDED") => {
+                self.clear_qr_cache().await;
                 return self.prepare_2fa_prompt().await;
             }
-            Err(err) => return Err(map_invocation_error(err)),
+            Err(err) => return Err(err.into_tm_error()),
         };
 
         self.handle_qr_login_response(resp).await
+    }
+
+    async fn clear_qr_cache(&self) {
+        self.auth_pending.lock().await.qr_token = None;
+        self.qr_update_ready.store(false, Ordering::Release);
     }
 
     async fn handle_qr_login_response(
@@ -314,100 +441,181 @@ impl GrammersTransport {
         let mut migrate_hops = 0usize;
 
         while let tl::enums::auth::LoginToken::MigrateTo(mig) = token_resp {
-            if migrate_hops >= MAX_QR_MIGRATE_RETRIES || !visited_dcs.insert(mig.dc_id) {
+            if mig.dc_id <= 0
+                || migrate_hops >= MAX_QR_MIGRATE_RETRIES
+                || !visited_dcs.insert(mig.dc_id)
+            {
                 return Err(TmError::Telegram(format!(
                     "rejected cyclic or excessive loginTokenMigrateTo (DC {})",
                     mig.dc_id
                 )));
             }
             migrate_hops += 1;
-            self.session
-                .set_home_dc_id(mig.dc_id)
-                .await
-                .map_err(|e| TmError::Telegram(e.to_string()))?;
+            let prev_dc = self.session.home_dc_id().unwrap_or(0);
+            self.switch_home_dc(prev_dc, mig.dc_id).await?;
             token_resp = match self
-                .client
-                .invoke_in_dc(
+                .invoke_in_dc_raw_with_retry(
                     mig.dc_id,
+                    "auth.importLoginToken",
                     &tl::functions::auth::ImportLoginToken { token: mig.token },
+                    true,
                 )
                 .await
             {
                 Ok(resp) => resp,
-                Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
+                Err(err) if err.is_rpc("SESSION_PASSWORD_NEEDED") => {
+                    self.clear_qr_cache().await;
                     return self.prepare_2fa_prompt().await;
                 }
-                Err(err) => return Err(map_invocation_error(err)),
+                Err(err) => return Err(err.into_tm_error()),
             };
         }
 
         match token_resp {
             tl::enums::auth::LoginToken::Token(tok) => {
-                if i64::from(tok.expires) <= unix_now_secs() {
+                let expires = i64::from(tok.expires);
+                if expires <= unix_now_secs() {
+                    self.clear_qr_cache().await;
                     return Ok(QrPollResult::Expired);
                 }
-                let qr = build_qr_login_token(tok.token, i64::from(tok.expires))?;
+                let qr = build_qr_login_token(tok.token, expires)?;
+                self.auth_pending.lock().await.qr_token = Some(qr.clone());
                 Ok(QrPollResult::Pending(qr))
             }
-            tl::enums::auth::LoginToken::Success(ok) => match ok.authorization {
-                tl::enums::auth::Authorization::Authorization(auth) => {
-                    let user = self.finalize_auth_user(auth.user).await?;
-                    Ok(QrPollResult::Authorized(user))
+            tl::enums::auth::LoginToken::Success(ok) => {
+                self.clear_qr_cache().await;
+                match ok.authorization {
+                    tl::enums::auth::Authorization::Authorization(auth) => {
+                        let user = self.finalize_auth_user(auth.user).await?;
+                        Ok(QrPollResult::Authorized(user))
+                    }
+                    tl::enums::auth::Authorization::SignUpRequired(_) => Err(TmError::AuthRequired(
+                        "sign up with an official Telegram client first".into(),
+                    )),
                 }
-                tl::enums::auth::Authorization::SignUpRequired(_) => Err(TmError::AuthRequired(
-                    "sign up with an official Telegram client first".into(),
-                )),
-            },
+            }
             tl::enums::auth::LoginToken::MigrateTo(_) => Err(TmError::Telegram(
                 "unexpected repeated loginTokenMigrateTo".into(),
             )),
         }
     }
 
-    /// Requests an OTP login code via SMS or another active Telegram client.
+    /// Requests an OTP login code via SMS or another active Telegram client using raw
+    /// `auth.sendCode` (safely handling `303 PHONE_MIGRATE`, `SentCode::Success`, and
+    /// `SentCode::PaymentRequired` without panicking).
     pub async fn request_login_code(&self, phone: &str) -> Result<()> {
-        let token = self
-            .client
-            .request_login_code(phone.trim(), self.api_hash.as_str())
+        let trimmed_phone = phone.trim().to_string();
+        let req = tl::functions::auth::SendCode {
+            phone_number: trimmed_phone.clone(),
+            api_id: self.api_id,
+            api_hash: self.api_hash.as_str().to_string(),
+            settings: tl::types::CodeSettings {
+                allow_flashcall: false,
+                current_number: false,
+                allow_app_hash: false,
+                allow_missed_call: false,
+                allow_firebase: false,
+                logout_tokens: None,
+                token: None,
+                app_sandbox: None,
+                unknown_number: false,
+            }
+            .into(),
+        };
+
+        let sent = self
+            .invoke_home_raw("auth.sendCode", &req, false)
             .await
-            .map_err(map_invocation_error)?;
-        let mut pending = self.auth_pending.lock().await;
-        pending.login_token = Some(token);
-        pending.password_token = None;
-        pending.password_required = false;
-        Ok(())
+            .map_err(RawInvokeError::into_tm_error)?;
+
+        match sent {
+            tl::enums::auth::SentCode::Code(code) => {
+                let mut pending = self.auth_pending.lock().await;
+                pending.login_token = Some(PhoneLoginToken {
+                    phone: trimmed_phone,
+                    phone_code_hash: code.phone_code_hash,
+                });
+                pending.pre_authorized_user = None;
+                pending.password_token = None;
+                pending.password_required = false;
+                pending.qr_token = None;
+                Ok(())
+            }
+            tl::enums::auth::SentCode::Success(success) => match success.authorization {
+                tl::enums::auth::Authorization::Authorization(auth) => {
+                    let user = self.finalize_auth_user(auth.user).await?;
+                    let mut pending = self.auth_pending.lock().await;
+                    pending.login_token = None;
+                    pending.pre_authorized_user = Some(user);
+                    pending.password_token = None;
+                    pending.password_required = false;
+                    pending.qr_token = None;
+                    Ok(())
+                }
+                tl::enums::auth::Authorization::SignUpRequired(_) => Err(TmError::AuthRequired(
+                    "sign up with an official Telegram client first".into(),
+                )),
+            },
+            tl::enums::auth::SentCode::PaymentRequired(pay) => {
+                let mut pending = self.auth_pending.lock().await;
+                pending.login_token = None;
+                pending.pre_authorized_user = None;
+                Err(map_sent_code_payment_required(&pay))
+            }
+        }
     }
 
     /// Submits the phone OTP verification code obtained after [`Self::request_login_code`].
     pub async fn sign_in_code(&self, code: &str) -> Result<SignInOutcome> {
-        let res = {
-            let pending = self.auth_pending.lock().await;
+        let (phone, phone_code_hash) = {
+            let mut pending = self.auth_pending.lock().await;
+            if let Some(user) = pending.pre_authorized_user.take() {
+                return Ok(SignInOutcome::Authorized(user));
+            }
             let login_token = pending.login_token.as_ref().ok_or_else(|| {
                 TmError::AuthRequired("request_login_code must be called first".into())
             })?;
-            self.client.sign_in(login_token, code.trim()).await
+            (
+                login_token.phone.clone(),
+                login_token.phone_code_hash.clone(),
+            )
         };
 
-        match res {
-            Ok(user) => {
+        let req = tl::functions::auth::SignIn {
+            phone_number: phone,
+            phone_code_hash,
+            phone_code: Some(code.trim().to_string()),
+            email_verification: None,
+        };
+
+        match self.invoke_home_raw("auth.signIn", &req, false).await {
+            Ok(tl::enums::auth::Authorization::Authorization(auth)) => {
+                let user = self.finalize_auth_user(auth.user).await?;
                 let mut pending = self.auth_pending.lock().await;
                 pending.login_token = None;
+                pending.pre_authorized_user = None;
                 pending.password_token = None;
                 pending.password_required = false;
-                drop(pending);
-                self.set_state(ConnectionState::Connected);
-                Ok(SignInOutcome::Authorized(user_to_info(&user)))
+                pending.qr_token = None;
+                Ok(SignInOutcome::Authorized(user))
             }
-            Err(SignInError::PasswordRequired(pw_token)) => {
+            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                Ok(SignInOutcome::SignUpRequired)
+            }
+            Err(err) if err.is_rpc("SESSION_PASSWORD_NEEDED") => {
+                let pw_token = self.fetch_validated_password_token().await?;
                 let hint = pw_token.hint().map(str::to_string);
                 let mut pending = self.auth_pending.lock().await;
                 pending.login_token = None;
+                pending.pre_authorized_user = None;
                 pending.password_token = Some(pw_token);
                 pending.password_required = true;
                 Ok(SignInOutcome::PasswordRequired { hint })
             }
-            Err(SignInError::SignUpRequired) => Ok(SignInOutcome::SignUpRequired),
-            Err(err) => Err(map_sign_in_error(err)),
+            Err(err) if err.is_rpc("PHONE_CODE_*") => {
+                Err(TmError::InvalidInput("invalid verification code".into()))
+            }
+            Err(err) => Err(err.into_tm_error()),
         }
     }
 
@@ -431,10 +639,13 @@ impl GrammersTransport {
             Ok(user) => {
                 let mut pending = self.auth_pending.lock().await;
                 pending.login_token = None;
+                pending.pre_authorized_user = None;
                 pending.password_token = None;
                 pending.password_required = false;
+                pending.qr_token = None;
                 drop(pending);
-                self.set_state(ConnectionState::Connected);
+                self.qr_update_ready.store(false, Ordering::Release);
+                self.update_state(set_state_if_not_disconnected(ConnectionState::Connected));
                 Ok(user_to_info(&user))
             }
             Err(SignInError::InvalidPassword(retry_token)) => {
@@ -445,7 +656,7 @@ impl GrammersTransport {
             }
             Err(SignInError::Other(inner)) if is_unauthorized(&inner) => {
                 self.auth_pending.lock().await.password_required = false;
-                self.set_state(ConnectionState::Unauthorized);
+                self.update_state(set_state_if_not_disconnected(ConnectionState::Unauthorized));
                 Err(map_invocation_error(inner))
             }
             Err(err) => {
@@ -468,11 +679,19 @@ impl GrammersTransport {
         {
             let mut pending = self.auth_pending.lock().await;
             pending.login_token = None;
+            pending.pre_authorized_user = None;
             pending.password_token = None;
             pending.password_required = false;
+            pending.qr_token = None;
         }
-        self.auth_copied_dcs.lock().await.clear();
-        if let Ok(mut cache) = self.file_ref_cache.lock() {
+        self.qr_update_ready.store(false, Ordering::Release);
+        {
+            let _guard = self.auth_copied_dcs.lock().await;
+            if let Ok(mut epochs) = self.auth_dc_epochs.lock() {
+                epochs.clear();
+            }
+        }
+        if let Ok(mut cache) = self.doc_coords_cache.lock() {
             cache.clear();
         }
         self.set_state(ConnectionState::Unauthorized);
@@ -481,10 +700,11 @@ impl GrammersTransport {
 
     async fn fetch_validated_password_token(&self) -> Result<PasswordToken> {
         let password_enum = self
-            .client
-            .invoke(&tl::functions::account::GetPassword {})
-            .await
-            .map_err(map_invocation_error)?;
+            .invoke_home_idempotent(
+                "account.getPassword",
+                &tl::functions::account::GetPassword {},
+            )
+            .await?;
         let password: tl::types::account::Password = password_enum.into();
         validate_password_info(&password)?;
         Ok(PasswordToken::new(password))
@@ -513,7 +733,23 @@ impl GrammersTransport {
             .cache_peer(peer)
             .await
             .map_err(|e| TmError::Telegram(e.to_string()))?;
-        self.set_state(ConnectionState::Connected);
+        if let Ok(tl::enums::updates::State::State(state)) = self
+            .client
+            .invoke(&tl::functions::updates::GetState {})
+            .await
+        {
+            let _ = self
+                .session
+                .set_update_state(UpdateState::All(UpdatesState {
+                    pts: state.pts,
+                    qts: state.qts,
+                    date: state.date,
+                    seq: state.seq,
+                    channels: Vec::new(),
+                }))
+                .await;
+        }
+        self.update_state(set_state_if_not_disconnected(ConnectionState::Connected));
         Ok(AuthUserInfo {
             user_id: u.id,
             first_name: u.first_name.unwrap_or_default(),
@@ -527,6 +763,24 @@ impl GrammersTransport {
         if let Ok(mut g) = self.state.lock() {
             *g = new_state;
         }
+    }
+
+    fn update_state(&self, transition: impl FnOnce(&ConnectionState) -> Option<ConnectionState>) {
+        if let Ok(mut g) = self.state.lock()
+            && let Some(next) = transition(&g)
+        {
+            *g = next;
+        }
+    }
+
+    async fn switch_home_dc(&self, old_dc: i32, new_dc: i32) -> Result<()> {
+        if old_dc > 0 && old_dc != new_dc {
+            self.sender_handle.disconnect_from_dc(old_dc);
+        }
+        self.session
+            .set_home_dc_id(new_dc)
+            .await
+            .map_err(|e| TmError::Telegram(e.to_string()))
     }
 
     async fn invoke_home<R: tl::RemoteCall>(
@@ -553,6 +807,20 @@ impl GrammersTransport {
         self.invoke_in_dc_with_retry(dc_id, op_name, req, true).await
     }
 
+    async fn invoke_home_raw<R: tl::RemoteCall>(
+        &self,
+        op_name: &str,
+        req: &R,
+        retry_transient: bool,
+    ) -> std::result::Result<R::Return, RawInvokeError> {
+        let dc_id = self
+            .session
+            .home_dc_id()
+            .map_err(|e| RawInvokeError::Tm(TmError::Telegram(e.to_string())))?;
+        self.invoke_in_dc_raw_with_retry(dc_id, op_name, req, retry_transient)
+            .await
+    }
+
     async fn invoke_in_dc_with_retry<R: tl::RemoteCall>(
         &self,
         dc_id: i32,
@@ -560,12 +828,55 @@ impl GrammersTransport {
         req: &R,
         retry_transient: bool,
     ) -> Result<R::Return> {
+        self.invoke_in_dc_raw_with_retry(dc_id, op_name, req, retry_transient)
+            .await
+            .map_err(RawInvokeError::into_tm_error)
+    }
+
+    async fn invoke_in_dc_raw_with_retry<R: tl::RemoteCall>(
+        &self,
+        initial_dc_id: i32,
+        op_name: &str,
+        req: &R,
+        retry_transient: bool,
+    ) -> std::result::Result<R::Return, RawInvokeError> {
+        let mut dc_id = initial_dc_id;
+        let mut visited_dcs = HashSet::from([dc_id]);
+        let mut migrate_attempts = 0usize;
         let mut flood_attempts = 0usize;
         let mut transient_attempts = 0usize;
         loop {
             match self.client.invoke_in_dc(dc_id, req).await {
-                Ok(val) => return Ok(val),
+                Ok(val) => {
+                    self.update_state(|cur| next_state_on_rpc_ok(cur, op_name));
+                    return Ok(val);
+                }
                 Err(err) => {
+                    let is_home_dc = self.session.home_dc_id().ok() == Some(dc_id);
+                    if is_home_dc
+                        && file_migrate_dc_id(&err).is_none()
+                        && let Some(target_dc) = migrate_dc_id(&err)
+                    {
+                        let next_dc = resolve_home_migrate(
+                            target_dc,
+                            dc_id,
+                            &mut visited_dcs,
+                            &mut migrate_attempts,
+                        )
+                        .map_err(RawInvokeError::Tm)?;
+                        warn!(
+                            op = op_name,
+                            from_dc = dc_id,
+                            to_dc = next_dc,
+                            error = %err,
+                            "Telegram 303 home-DC migration; updating home_dc_id and retrying"
+                        );
+                        self.switch_home_dc(dc_id, next_dc)
+                            .await
+                            .map_err(RawInvokeError::Tm)?;
+                        dc_id = next_dc;
+                        continue;
+                    }
                     if let Some(secs) = flood_wait_seconds(&err) {
                         self.tracker
                             .record_flood_wait(Some(self.account_id), op_name, secs);
@@ -583,7 +894,7 @@ impl GrammersTransport {
                             tokio::time::sleep(Duration::from_secs(secs)).await;
                             continue;
                         }
-                        return Err(TmError::FloodWait { seconds: secs });
+                        return Err(RawInvokeError::Tm(TmError::FloodWait { seconds: secs }));
                     }
                     if retry_transient && is_transient_rpc_error(&err) {
                         transient_attempts += 1;
@@ -601,24 +912,31 @@ impl GrammersTransport {
                             continue;
                         }
                     }
-                    if is_unauthorized(&err)
-                        && self.session.home_dc_id().ok() == Some(dc_id)
-                    {
-                        self.set_state(ConnectionState::Unauthorized);
+                    if is_unauthorized(&err) && is_home_dc {
+                        self.update_state(set_state_if_not_disconnected(
+                            ConnectionState::Unauthorized,
+                        ));
+                        return Err(RawInvokeError::Invocation(err));
                     }
-                    return Err(map_invocation_error(err));
+                    if is_home_dc && is_network_invocation_error(&err) {
+                        let msg = err.to_string();
+                        self.update_state(|cur| next_state_on_rpc_network_err(cur, msg));
+                    }
+                    return Err(RawInvokeError::Invocation(err));
                 }
             }
         }
     }
 
-    async fn copy_auth_to_dc(&self, target_dc: i32, force_refresh: bool) -> Result<()> {
-        let mut copied = self.auth_copied_dcs.lock().await;
-        if force_refresh {
-            copied.retain(|&dc| dc != target_dc);
-        } else if copied.contains(&target_dc) {
-            return Ok(());
-        }
+    fn foreign_dc_auth_epoch(&self, home_dc: i32, target_dc: i32) -> u64 {
+        self.auth_dc_epochs
+            .lock()
+            .map(|g| g.current_epoch(home_dc, target_dc))
+            .unwrap_or(0)
+    }
+
+    async fn copy_auth_to_dc(&self, target_dc: i32, observed_epoch: Option<u64>) -> Result<()> {
+        let _guard = self.auth_copied_dcs.lock().await;
         let home_dc = self
             .session
             .home_dc_id()
@@ -626,32 +944,63 @@ impl GrammersTransport {
         if target_dc == home_dc {
             return Ok(());
         }
+        {
+            let epochs = self
+                .auth_dc_epochs
+                .lock()
+                .map_err(|_| TmError::Internal("auth_dc_epochs lock poisoned".into()))?;
+            let min_required = observed_epoch.unwrap_or(0);
+            if epochs.already_refreshed(home_dc, target_dc, min_required) {
+                debug!(
+                    home_dc,
+                    target_dc,
+                    observed_epoch = min_required,
+                    "reusing recently completed foreign-DC authorization copy"
+                );
+                return Ok(());
+            }
+        }
+
         let tl::enums::auth::ExportedAuthorization::Authorization(exported) = self
-            .client
-            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: target_dc })
-            .await
-            .map_err(|err| {
-                if is_unauthorized(&err) {
-                    self.set_state(ConnectionState::Unauthorized);
-                }
-                map_invocation_error(err)
-            })?;
-        self.client
-            .invoke_in_dc(
-                target_dc,
-                &tl::functions::auth::ImportAuthorization {
-                    id: exported.id,
-                    bytes: exported.bytes,
-                },
+            .invoke_in_dc_with_retry(
+                home_dc,
+                "auth.exportAuthorization",
+                &tl::functions::auth::ExportAuthorization { dc_id: target_dc },
+                true,
             )
-            .await
-            .map_err(map_invocation_error)?;
-        copied.push(target_dc);
+            .await?;
+
+        let current_home_dc = self
+            .session
+            .home_dc_id()
+            .map_err(|e| TmError::Telegram(e.to_string()))?;
+        if target_dc == current_home_dc {
+            return Ok(());
+        }
+
+        self.invoke_in_dc_with_retry(
+            target_dc,
+            "auth.importAuthorization",
+            &tl::functions::auth::ImportAuthorization {
+                id: exported.id,
+                bytes: exported.bytes,
+            },
+            true,
+        )
+        .await?;
+
+        if let Ok(mut epochs) = self.auth_dc_epochs.lock() {
+            epochs.record_completed(current_home_dc, target_dc);
+        }
         Ok(())
     }
 
     async fn shutdown_runner(&self) {
         self.client.disconnect();
+        if let Some(handle) = self.updates_task.lock().await.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         if let Some(mut handle) = self.runner_task.lock().await.take()
             && tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut handle)
                 .await
@@ -666,20 +1015,33 @@ impl GrammersTransport {
         }
     }
 
-    fn cached_file_ref(&self, channel_id: i64, msg_id: i64) -> Option<Vec<u8>> {
-        self.file_ref_cache
+    fn cached_doc_coords(&self, channel_id: i64, msg_id: i64) -> Option<CachedDocCoords> {
+        self.doc_coords_cache
             .lock()
             .ok()
             .and_then(|g| g.get(&(channel_id, msg_id)).cloned())
     }
 
-    fn store_file_ref(&self, channel_id: i64, msg_id: i64, file_ref: &[u8]) {
-        if let Ok(mut g) = self.file_ref_cache.lock() {
+    fn store_doc_coords(&self, channel_id: i64, doc: &UploadedDoc) {
+        self.store_doc_coords_tuple(
+            channel_id,
+            doc.msg_id,
+            CachedDocCoords {
+                file_id: doc.file_id,
+                access_hash: doc.access_hash,
+                dc_id: doc.dc_id,
+                file_ref: doc.file_ref.clone(),
+            },
+        );
+    }
+
+    fn store_doc_coords_tuple(&self, channel_id: i64, msg_id: i64, coords: CachedDocCoords) {
+        if let Ok(mut g) = self.doc_coords_cache.lock() {
             // Keep bounded to avoid unbounded RAM growth over millions of messages.
             if g.len() > 16_384 {
                 g.clear();
             }
-            g.insert((channel_id, msg_id), file_ref.to_vec());
+            g.insert((channel_id, msg_id), coords);
         }
     }
 
@@ -696,12 +1058,12 @@ impl GrammersTransport {
             )
             .await?;
 
-        let messages = unpack_messages_list(resp);
+        let (messages, _) = unpack_messages_list(resp);
         for msg in messages {
             if let Some(doc) = extract_doc_from_message(&msg)
                 && doc.msg_id == msg_id
             {
-                self.store_file_ref(channel.channel_id, doc.msg_id, &doc.file_ref);
+                self.store_doc_coords(channel.channel_id, &doc);
                 return Ok(doc);
             }
         }
@@ -710,24 +1072,98 @@ impl GrammersTransport {
             channel.channel_id
         )))
     }
+
+    async fn fetch_docs_meta_batch(
+        &self,
+        channel: ChannelRef,
+        msg_ids: &[i64],
+    ) -> Result<HashMap<i64, UploadedDoc>> {
+        let mut out = HashMap::new();
+        if msg_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut seen = HashSet::new();
+        let unique_ids: Vec<i32> = msg_ids
+            .iter()
+            .copied()
+            .filter(|&id| seen.insert(id))
+            .filter_map(|id| i32::try_from(id).ok())
+            .collect();
+        for chunk in unique_ids.chunks(HISTORY_PAGE_SIZE as usize) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let input_ids: Vec<tl::enums::InputMessage> = chunk
+                .iter()
+                .map(|&id| tl::types::InputMessageId { id }.into())
+                .collect();
+            let resp = self
+                .invoke_home_idempotent(
+                    "channels.getMessages",
+                    &tl::functions::channels::GetMessages {
+                        channel: channel.to_input_channel(),
+                        id: input_ids,
+                    },
+                )
+                .await?;
+            let (messages, _) = unpack_messages_list(resp);
+            for msg in &messages {
+                if let Some(doc) = extract_doc_from_message(msg) {
+                    self.store_doc_coords(channel.channel_id, &doc);
+                    out.insert(doc.msg_id, doc);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn resolve_forwarded_docs(
+        &self,
+        target_channel: ChannelRef,
+        updates: tl::enums::Updates,
+        src_ids: &[i32],
+        random_ids: &[i64],
+    ) -> Result<HashMap<i64, UploadedDoc>> {
+        let mut extracted = extract_forwarded_docs(updates, src_ids, random_ids);
+        if !extracted.missing_dst_ids.is_empty() {
+            let dst_ids: Vec<i64> = extracted
+                .missing_dst_ids
+                .iter()
+                .map(|&(_, dst_id)| dst_id)
+                .collect();
+            let fetched = self.fetch_docs_meta_batch(target_channel, &dst_ids).await?;
+            for (src_id, dst_id) in extracted.missing_dst_ids {
+                if let Some(doc) = fetched.get(&dst_id) {
+                    extracted.docs.insert(src_id, doc.clone());
+                }
+            }
+        }
+        for doc in extracted.docs.values() {
+            self.store_doc_coords(target_channel.channel_id, doc);
+        }
+        Ok(extracted.docs)
+    }
 }
 
 impl TgTransport for GrammersTransport {
     fn is_authorized(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
-            match self.client.is_authorized().await {
-                Ok(true) => {
-                    self.set_state(ConnectionState::Connected);
+            match self
+                .invoke_home_idempotent("updates.getState", &tl::functions::updates::GetState {})
+                .await
+            {
+                Ok(_) => {
+                    self.update_state(|cur| next_state_on_auth_probe(cur, Ok(true)));
                     Ok(true)
                 }
-                Ok(false) => {
-                    self.set_state(ConnectionState::Unauthorized);
+                Err(TmError::AuthRequired(_)) => {
+                    self.update_state(|cur| next_state_on_auth_probe(cur, Ok(false)));
                     Ok(false)
                 }
                 Err(err) => {
-                    let mapped = map_invocation_error(err);
-                    self.set_state(ConnectionState::Error(mapped.to_string()));
-                    Err(mapped)
+                    let msg = err.to_string();
+                    self.update_state(|cur| next_state_on_auth_probe(cur, Err(msg)));
+                    Err(err)
                 }
             }
         })
@@ -740,115 +1176,128 @@ impl TgTransport for GrammersTransport {
             .unwrap_or(ConnectionState::Disconnected)
     }
 
+    fn mark_connection_error(&self, message: String) {
+        self.update_state(|cur| next_state_on_rpc_network_err(cur, message));
+    }
+
     fn list_channels(&self) -> BoxFuture<'_, Result<Vec<ChannelInfo>>> {
         Box::pin(async move {
-            let mut channels = Vec::new();
-            let mut offset_date = 0;
-            let mut offset_id = 0;
-            let mut offset_peer = tl::enums::InputPeer::Empty;
+            let mut channels_by_id: HashMap<i64, ChannelInfo> = HashMap::new();
+            let mut channel_hashes: HashMap<i64, i64> = HashMap::new();
+            let mut chat_ids: HashSet<i64> = HashSet::new();
+            let mut user_hashes: HashMap<i64, i64> = HashMap::new();
 
-            loop {
-                let resp = self
-                    .invoke_home(
-                        "messages.getDialogs",
-                        &tl::functions::messages::GetDialogs {
-                            exclude_pinned: false,
-                            folder_id: None,
-                            offset_date,
-                            offset_id,
-                            offset_peer: offset_peer.clone(),
-                            limit: DIALOGS_PAGE_SIZE,
-                            hash: 0,
-                        },
-                    )
-                    .await?;
+            for folder_id in [0i32, 1i32] {
+                let mut offset_date = 0i32;
+                let mut offset_id = 0i32;
+                let mut offset_peer = tl::enums::InputPeer::Empty;
+                let mut seen_cursors: HashSet<(i32, i32, (u8, i64))> = HashSet::new();
 
-                let (dialogs, messages, users, chats, is_last) = match resp {
-                    tl::enums::messages::Dialogs::Dialogs(d) => {
-                        (d.dialogs, d.messages, d.users, d.chats, true)
-                    }
-                    tl::enums::messages::Dialogs::Slice(d) => {
-                        let done = d.dialogs.len() < DIALOGS_PAGE_SIZE as usize;
-                        (d.dialogs, d.messages, d.users, d.chats, done)
-                    }
-                    tl::enums::messages::Dialogs::NotModified(_) => break,
-                };
-
-                let mut peer_infos = Vec::new();
-                for chat in &chats {
-                    if let tl::enums::Chat::Channel(ch) = chat
-                        && let Some(access_hash) = ch.access_hash
+                for _page in 0..MAX_DIALOGS_PAGES_PER_FOLDER {
+                    let resp = match self
+                        .invoke_home_idempotent(
+                            "messages.getDialogs",
+                            &tl::functions::messages::GetDialogs {
+                                exclude_pinned: false,
+                                folder_id: Some(folder_id),
+                                offset_date,
+                                offset_id,
+                                offset_peer: offset_peer.clone(),
+                                limit: DIALOGS_PAGE_SIZE,
+                                hash: 0,
+                            },
+                        )
+                        .await
                     {
-                        let kind = if ch.megagroup {
-                            ChannelKind::Megagroup
-                        } else if ch.gigagroup {
-                            ChannelKind::Gigagroup
-                        } else {
-                            ChannelKind::Broadcast
-                        };
-                        peer_infos.push(PeerInfo::Channel {
-                            id: ch.id,
-                            auth: Some(PeerAuth::from_hash(access_hash)),
-                            kind: Some(kind),
-                        });
-                        channels.push(ChannelInfo {
-                            channel_id: ch.id,
-                            access_hash,
-                            title: ch.title.clone(),
-                            username: ch.username.clone(),
-                            is_broadcast: ch.broadcast,
-                            is_megagroup: ch.megagroup,
-                            is_creator: ch.creator,
-                        });
+                        Ok(r) => r,
+                        Err(err) if folder_id == 1 && !matches!(err, TmError::AuthRequired(_)) => {
+                            warn!(folder_id, error = %err, "failed to load archived Telegram dialogs; continuing with main folder");
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+
+                    let (dialogs, messages, users, chats, is_last) = match resp {
+                        tl::enums::messages::Dialogs::Dialogs(d) => {
+                            (d.dialogs, d.messages, d.users, d.chats, true)
+                        }
+                        tl::enums::messages::Dialogs::Slice(d) => {
+                            // Telegram frequently returns fewer than `limit` dialogs in Slice
+                            // even when more pages exist; stop only on empty/cursor-end/cycle.
+                            (d.dialogs, d.messages, d.users, d.chats, false)
+                        }
+                        tl::enums::messages::Dialogs::NotModified(_) => break,
+                    };
+
+                    let mut peer_infos = Vec::new();
+                    collect_dialog_page_peers(
+                        &chats,
+                        &users,
+                        &mut channel_hashes,
+                        &mut chat_ids,
+                        &mut user_hashes,
+                        &mut channels_by_id,
+                        &mut peer_infos,
+                    );
+                    if !peer_infos.is_empty() {
+                        let _ = self.session.cache_peers(peer_infos).await;
+                    }
+
+                    if is_last || dialogs.is_empty() {
+                        break;
+                    }
+                    let Some((next_date, next_id, next_peer, pkey)) = extract_next_dialogs_cursor(
+                        &dialogs,
+                        &messages,
+                        &channel_hashes,
+                        &chat_ids,
+                        &user_hashes,
+                        offset_date,
+                    ) else {
+                        break;
+                    };
+                    if !seen_cursors.insert((next_date, next_id, pkey)) {
+                        break;
+                    }
+                    offset_date = next_date;
+                    offset_id = next_id;
+                    offset_peer = next_peer;
+                }
+            }
+
+            // `messages.getAllChats` is absent in grammers-tl-types 0.12.0; supplement with
+            // `channels.getAdminedPublicChannels` as a best-effort fallback for unmessaged channels.
+            if let Ok(resp) = self
+                .invoke_home_idempotent(
+                    "channels.getAdminedPublicChannels",
+                    &tl::functions::channels::GetAdminedPublicChannels {
+                        by_location: false,
+                        check_limit: false,
+                        for_personal: false,
+                        for_community_peer: false,
+                    },
+                )
+                .await
+            {
+                let mut peer_infos = Vec::new();
+                for chat in resp.chats() {
+                    if let tl::enums::Chat::Channel(ch) = chat
+                        && !ch.min
+                        && !ch.left
+                        && let Some(access_hash) = ch.access_hash
+                        && !channels_by_id.contains_key(&ch.id)
+                    {
+                        peer_infos.push(channel_peer_info(&ch, access_hash));
+                        channels_by_id.insert(ch.id, channel_info_from_tl(&ch, access_hash));
                     }
                 }
                 if !peer_infos.is_empty() {
                     let _ = self.session.cache_peers(peer_infos).await;
                 }
-
-                if is_last || dialogs.is_empty() {
-                    break;
-                }
-                if let Some(tl::enums::Dialog::Dialog(last)) = dialogs.last() {
-                    offset_id = last.top_message;
-                    if let Some(msg) = messages.iter().find(|m| m.id() == last.top_message)
-                        && let tl::enums::Message::Message(inner) = msg
-                    {
-                        offset_date = inner.date;
-                    }
-                    offset_peer = match &last.peer {
-                        tl::enums::Peer::Channel(pc) => channels
-                            .iter()
-                            .find(|c| c.channel_id == pc.channel_id)
-                            .map(|info| info.as_ref().to_input_peer())
-                            .unwrap_or(tl::enums::InputPeer::Empty),
-                        tl::enums::Peer::Chat(pc) => {
-                            tl::types::InputPeerChat { chat_id: pc.chat_id }.into()
-                        }
-                        tl::enums::Peer::User(pu) => users
-                            .iter()
-                            .find_map(|u| match u {
-                                tl::enums::User::User(inner) if inner.id == pu.user_id => Some(
-                                    tl::types::InputPeerUser {
-                                        user_id: inner.id,
-                                        access_hash: inner.access_hash.unwrap_or(0),
-                                    }
-                                    .into(),
-                                ),
-                                _ => None,
-                            })
-                            .unwrap_or(tl::enums::InputPeer::Empty),
-                    };
-                    if matches!(offset_peer, tl::enums::InputPeer::Empty) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
             }
 
+            let mut channels: Vec<ChannelInfo> = channels_by_id.into_values().collect();
             channels.sort_by_key(|c| c.channel_id);
-            channels.dedup_by_key(|c| c.channel_id);
             Ok(channels)
         })
     }
@@ -887,21 +1336,9 @@ impl TgTransport for GrammersTransport {
                 {
                     let _ = self
                         .session
-                        .cache_peer(PeerInfo::Channel {
-                            id: ch.id,
-                            auth: Some(PeerAuth::from_hash(access_hash)),
-                            kind: Some(ChannelKind::Broadcast),
-                        })
+                        .cache_peer(channel_peer_info(&ch, access_hash))
                         .await;
-                    return Ok(ChannelInfo {
-                        channel_id: ch.id,
-                        access_hash,
-                        title: ch.title,
-                        username: ch.username,
-                        is_broadcast: ch.broadcast,
-                        is_megagroup: ch.megagroup,
-                        is_creator: ch.creator,
-                    });
+                    return Ok(channel_info_from_tl(&ch, access_hash));
                 }
             }
             Err(TmError::Telegram(
@@ -918,7 +1355,7 @@ impl TgTransport for GrammersTransport {
         Box::pin(async move {
             let input = ChannelRef::new(channel_id, access_hash).to_input_channel();
             let resp = self
-                .invoke_home(
+                .invoke_home_idempotent(
                     "channels.getChannels",
                     &tl::functions::channels::GetChannels { id: vec![input] },
                 )
@@ -933,15 +1370,7 @@ impl TgTransport for GrammersTransport {
                     && ch.id == channel_id
                 {
                     let resolved_hash = ch.access_hash.unwrap_or(access_hash);
-                    return Ok(ChannelInfo {
-                        channel_id: ch.id,
-                        access_hash: resolved_hash,
-                        title: ch.title,
-                        username: ch.username,
-                        is_broadcast: ch.broadcast,
-                        is_megagroup: ch.megagroup,
-                        is_creator: ch.creator,
-                    });
+                    return Ok(channel_info_from_tl(&ch, resolved_hash));
                 }
             }
             Err(TmError::NotFound(format!(
@@ -972,7 +1401,7 @@ impl TgTransport for GrammersTransport {
             let res = self.upload_blob_inner(channel, &req, &transfer_id, reader).await;
             match &res {
                 Ok(doc) => {
-                    self.store_file_ref(channel.channel_id, doc.msg_id, &doc.file_ref);
+                    self.store_doc_coords(channel.channel_id, doc);
                     self.tracker.complete_transfer(&transfer_id);
                 }
                 Err(err) => {
@@ -999,10 +1428,24 @@ impl TgTransport for GrammersTransport {
                 .session
                 .home_dc_id()
                 .map_err(|e| TmError::Telegram(e.to_string()))?;
-            let mut file_ref = self
-                .cached_file_ref(channel.channel_id, loc.msg_id)
-                .unwrap_or_else(|| loc.file_ref.clone());
-            let mut dc_id = loc.dc_id;
+            let (mut file_id, mut access_hash, mut file_ref, raw_dc_id) =
+                if let Some(cached) = self.cached_doc_coords(channel.channel_id, loc.msg_id) {
+                    (
+                        cached.file_id,
+                        cached.access_hash,
+                        cached.file_ref,
+                        cached.dc_id,
+                    )
+                } else {
+                    (
+                        loc.file_id,
+                        loc.access_hash,
+                        loc.file_ref.clone(),
+                        loc.dc_id,
+                    )
+                };
+            let mut dc_id = resolve_effective_dc_id(raw_dc_id, home_dc);
+            let mut coords_migrated = dc_id != raw_dc_id;
             let mut visited_dcs = HashSet::from([dc_id]);
             let mut out = Vec::with_capacity(limit);
             let mut cur_offset = offset;
@@ -1020,8 +1463,8 @@ impl TgTransport for GrammersTransport {
                     precise: true,
                     cdn_supported: false,
                     location: tl::types::InputDocumentFileLocation {
-                        id: loc.file_id,
-                        access_hash: loc.access_hash,
+                        id: file_id,
+                        access_hash,
                         file_reference: file_ref.clone(),
                         thumb_size: String::new(),
                     }
@@ -1030,9 +1473,30 @@ impl TgTransport for GrammersTransport {
                     limit: aligned_limit,
                 };
 
+                let cur_home_dc = self.session.home_dc_id().unwrap_or(home_dc);
+                let observed_auth_epoch = if dc_id != cur_home_dc {
+                    self.foreign_dc_auth_epoch(cur_home_dc, dc_id)
+                } else {
+                    0
+                };
+
                 match self.client.invoke_in_dc(dc_id, &rpc).await {
                     Ok(tl::enums::upload::File::File(file)) => {
+                        self.update_state(|cur| next_state_on_rpc_ok(cur, "upload.getFile"));
                         transient_retries = 0;
+                        if coords_migrated {
+                            self.store_doc_coords_tuple(
+                                channel.channel_id,
+                                loc.msg_id,
+                                CachedDocCoords {
+                                    file_id,
+                                    access_hash,
+                                    dc_id,
+                                    file_ref: file_ref.clone(),
+                                },
+                            );
+                            coords_migrated = false;
+                        }
                         if file.bytes.len() <= slice_start {
                             break;
                         }
@@ -1055,9 +1519,11 @@ impl TgTransport for GrammersTransport {
                         ));
                     }
                     Err(err) if is_unauthorized(&err) => {
-                        match classify_download_401(&err, dc_id, home_dc, auth_retries) {
+                        match classify_download_401(&err, dc_id, cur_home_dc, auth_retries) {
                             DownloadAuthAction::FailUnauthorized => {
-                                self.set_state(ConnectionState::Unauthorized);
+                                self.update_state(set_state_if_not_disconnected(
+                                    ConnectionState::Unauthorized,
+                                ));
                                 return Err(TmError::AuthRequired(err.to_string()));
                             }
                             DownloadAuthAction::FailAuthRequired => {
@@ -1068,9 +1534,11 @@ impl TgTransport for GrammersTransport {
                                 debug!(
                                     dc_id,
                                     attempt = auth_retries,
-                                    "foreign-DC AUTH_KEY_UNREGISTERED; evicting cache and re-exporting auth"
+                                    observed_auth_epoch,
+                                    "foreign-DC AUTH_KEY_UNREGISTERED; ensuring fresh foreign-DC auth"
                                 );
-                                self.copy_auth_to_dc(dc_id, true).await?;
+                                self.copy_auth_to_dc(dc_id, Some(observed_auth_epoch))
+                                    .await?;
                             }
                         }
                     }
@@ -1079,8 +1547,9 @@ impl TgTransport for GrammersTransport {
                             resolve_file_migrate(&err, dc_id, &mut visited_dcs, &mut migrate_retries)?;
                         debug!(from_dc = dc_id, to_dc = target_dc, "upload.getFile FILE_MIGRATE");
                         dc_id = target_dc;
+                        coords_migrated = true;
                     }
-                    Err(err) if is_file_ref_expired(&err) => {
+                    Err(err) if is_file_location_refreshable(&err) => {
                         if ref_retries >= MAX_FILE_REF_REFRESH_RETRIES {
                             return Err(map_invocation_error(err));
                         }
@@ -1088,15 +1557,21 @@ impl TgTransport for GrammersTransport {
                         debug!(
                             channel_id = channel.channel_id,
                             msg_id = loc.msg_id,
-                            "FILE_REFERENCE_EXPIRED; refreshing via channels.getMessages"
+                            error = %err,
+                            "stale document coordinates/file_ref; refreshing via channels.getMessages"
                         );
                         let fresh = self.fetch_doc_meta(channel, loc.msg_id).await?;
+                        file_id = fresh.file_id;
+                        access_hash = fresh.access_hash;
                         file_ref = fresh.file_ref;
-                        if fresh.dc_id != dc_id {
-                            dc_id = fresh.dc_id;
+                        let fresh_home_dc = self.session.home_dc_id().unwrap_or(cur_home_dc);
+                        let fresh_dc = resolve_effective_dc_id(fresh.dc_id, fresh_home_dc);
+                        if fresh_dc != dc_id {
+                            dc_id = fresh_dc;
                             visited_dcs.clear();
                             visited_dcs.insert(dc_id);
                         }
+                        coords_migrated = fresh_dc != fresh.dc_id;
                     }
                     Err(err) if flood_wait_seconds(&err).is_some() => {
                         let secs = flood_wait_seconds(&err).unwrap();
@@ -1112,7 +1587,14 @@ impl TgTransport for GrammersTransport {
                     Err(err) if is_transient_rpc_error(&err) => {
                         transient_retries += 1;
                         if transient_retries > MAX_TRANSIENT_RETRIES {
-                            return Err(map_invocation_error(err));
+                            let is_net_err =
+                                dc_id == cur_home_dc && is_network_invocation_error(&err);
+                            let mapped = map_invocation_error(err);
+                            if is_net_err {
+                                let msg = mapped.to_string();
+                                self.update_state(|cur| next_state_on_rpc_network_err(cur, msg));
+                            }
+                            return Err(mapped);
                         }
                         let delay = transient_retry_delay(transient_retries);
                         warn!(
@@ -1125,7 +1607,16 @@ impl TgTransport for GrammersTransport {
                         );
                         tokio::time::sleep(delay).await;
                     }
-                    Err(err) => return Err(map_invocation_error(err)),
+                    Err(err) => {
+                        let is_net_err =
+                            dc_id == cur_home_dc && is_network_invocation_error(&err);
+                        let mapped = map_invocation_error(err);
+                        if is_net_err {
+                            let msg = mapped.to_string();
+                            self.update_state(|cur| next_state_on_rpc_network_err(cur, msg));
+                        }
+                        return Err(mapped);
+                    }
                 }
             }
 
@@ -1212,7 +1703,7 @@ impl TgTransport for GrammersTransport {
                 let random_ids: Vec<i64> = ids.iter().map(|_| next_random_id()).collect();
 
                 let updates = self
-                    .invoke_home(
+                    .invoke_home_idempotent(
                         "messages.forwardMessages",
                         &tl::functions::messages::ForwardMessages {
                             silent: true,
@@ -1241,14 +1732,60 @@ impl TgTransport for GrammersTransport {
                     )
                     .await?;
 
-                let mut by_dst_msg_id = extract_forwarded_docs(updates, &ids, &random_ids);
+                let mut by_dst_msg_id = self
+                    .resolve_forwarded_docs(to_channel, updates, &ids, &random_ids)
+                    .await?;
                 for (src_id, doc) in by_dst_msg_id.drain() {
-                    self.store_file_ref(to_channel.channel_id, doc.msg_id, &doc.file_ref);
                     mapped.insert(src_id, doc);
                 }
             }
 
             Ok(mapped)
+        })
+    }
+
+    fn probe_channel_has_snapshot<'a>(
+        &'a self,
+        channel: ChannelRef,
+        prefix: &'a str,
+        suffix: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let resp = self
+                .invoke_home_idempotent(
+                    "messages.search",
+                    &tl::functions::messages::Search {
+                        peer: channel.to_input_peer(),
+                        q: prefix.to_string(),
+                        from_id: None,
+                        saved_peer_id: None,
+                        saved_reaction: None,
+                        top_msg_id: None,
+                        filter: tl::enums::MessagesFilter::InputMessagesFilterDocument,
+                        min_date: 0,
+                        max_date: 0,
+                        offset_id: 0,
+                        add_offset: 0,
+                        limit: 5,
+                        max_id: 0,
+                        min_id: 0,
+                        hash: 0,
+                    },
+                )
+                .await?;
+
+            let (messages, _) = unpack_messages_list(resp);
+            for msg in &messages {
+                if let Some(doc) = extract_doc_from_message(msg) {
+                    self.store_doc_coords(channel.channel_id, &doc);
+                    if (doc.file_name.starts_with(prefix) || doc.caption.starts_with(prefix))
+                        && doc.file_name.ends_with(suffix)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -1258,17 +1795,11 @@ impl TgTransport for GrammersTransport {
         filter: &'a ListDocsFilter,
     ) -> BoxFuture<'a, Result<Vec<UploadedDoc>>> {
         Box::pin(async move {
-            let mut results = Vec::new();
-            let mut offset_id = if filter.max_msg_id > 0 {
-                (filter.max_msg_id as i32).saturating_add(1)
-            } else {
-                0
-            };
-            let min_id = filter.min_msg_id.max(0) as i32;
-
-            loop {
-                let resp = self
-                    .invoke_home(
+            paginate_channel_docs(
+                filter,
+                MAX_HISTORY_PAGES,
+                |offset_id, min_id| async move {
+                    self.invoke_home_idempotent(
                         "messages.getHistory",
                         &tl::functions::messages::GetHistory {
                             peer: channel.to_input_peer(),
@@ -1281,48 +1812,13 @@ impl TgTransport for GrammersTransport {
                             hash: 0,
                         },
                     )
-                    .await?;
-
-                let messages = unpack_messages_list(resp);
-                if messages.is_empty() {
-                    break;
-                }
-
-                let page_len = messages.len();
-                let mut min_seen = i32::MAX;
-                for msg in &messages {
-                    let id = msg.id();
-                    if id < min_seen {
-                        min_seen = id;
-                    }
-                    if let Some(doc) = extract_doc_from_message(msg) {
-                        self.store_file_ref(channel.channel_id, doc.msg_id, &doc.file_ref);
-                        if doc.msg_id <= filter.min_msg_id {
-                            continue;
-                        }
-                        if filter.max_msg_id > 0 && doc.msg_id > filter.max_msg_id {
-                            continue;
-                        }
-                        if let Some(prefix) = &filter.prefix
-                            && !doc.file_name.starts_with(prefix)
-                            && !doc.caption.starts_with(prefix)
-                        {
-                            continue;
-                        }
-                        results.push(doc);
-                        if filter.limit > 0 && results.len() >= filter.limit {
-                            return Ok(results);
-                        }
-                    }
-                }
-
-                if page_len < HISTORY_PAGE_SIZE as usize || min_seen <= min_id + 1 || min_seen == i32::MAX {
-                    break;
-                }
-                offset_id = min_seen;
-            }
-
-            Ok(results)
+                    .await
+                },
+                |doc| {
+                    self.store_doc_coords(channel.channel_id, doc);
+                },
+            )
+            .await
         })
     }
 
@@ -1342,7 +1838,7 @@ impl TgTransport for GrammersTransport {
                     continue;
                 }
                 let tl::enums::messages::AffectedMessages::Messages(affected) = self
-                    .invoke_home(
+                    .invoke_home_idempotent(
                         "channels.deleteMessages",
                         &tl::functions::channels::DeleteMessages {
                             channel: channel.to_input_channel(),
@@ -1485,7 +1981,7 @@ impl GrammersTransport {
 
         let random_id = next_random_id();
         let updates = self
-            .invoke_home(
+            .invoke_home_idempotent(
                 "messages.sendMedia",
                 &tl::functions::messages::SendMedia {
                     silent: true,
@@ -1513,8 +2009,13 @@ impl GrammersTransport {
             )
             .await?;
 
-        let docs = extract_forwarded_docs(updates, &[0], &[random_id]);
-        if let Some(doc) = docs.into_values().next() {
+        let docs = self
+            .resolve_forwarded_docs(channel, updates, &[0], &[random_id])
+            .await?;
+        if let Some(mut doc) = docs.into_values().next() {
+            if doc.caption.is_empty() && !req.caption.is_empty() {
+                doc.caption = req.caption.clone();
+            }
             info!(
                 channel_id = channel.channel_id,
                 msg_id = doc.msg_id,
@@ -1555,6 +2056,64 @@ fn classify_download_401(
         return DownloadAuthAction::FailAuthRequired;
     }
     DownloadAuthAction::ReexportForeignDc
+}
+
+fn resolve_effective_dc_id(raw_dc_id: i32, home_dc: i32) -> i32 {
+    if raw_dc_id > 0 { raw_dc_id } else { home_dc }
+}
+
+fn resolve_home_migrate(
+    target_dc: i32,
+    current_dc: i32,
+    visited_dcs: &mut HashSet<i32>,
+    migrate_retries: &mut usize,
+) -> Result<i32> {
+    if target_dc <= 0
+        || *migrate_retries >= MAX_HOME_MIGRATE_RETRIES
+        || target_dc == current_dc
+        || !visited_dcs.insert(target_dc)
+    {
+        return Err(TmError::Telegram(format!(
+            "rejected cyclic or excessive home-DC migration from DC {current_dc} to DC {target_dc}"
+        )));
+    }
+    *migrate_retries += 1;
+    Ok(target_dc)
+}
+
+fn updates_like_has_login_token(update: &UpdatesLike) -> bool {
+    let UpdatesLike::Updates(updates) = update else {
+        return false;
+    };
+    match updates {
+        tl::enums::Updates::UpdateShort(u) => matches!(u.update, tl::enums::Update::LoginToken),
+        tl::enums::Updates::Updates(u) => u
+            .updates
+            .iter()
+            .any(|upd| matches!(upd, tl::enums::Update::LoginToken)),
+        tl::enums::Updates::Combined(u) => u
+            .updates
+            .iter()
+            .any(|upd| matches!(upd, tl::enums::Update::LoginToken)),
+        _ => false,
+    }
+}
+
+fn qr_poll_needs_rpc(cached: Option<&QrLoginToken>, update_ready: bool, now_secs: i64) -> bool {
+    if update_ready {
+        return true;
+    }
+    match cached {
+        None => true,
+        Some(tok) => now_secs >= tok.expires,
+    }
+}
+
+fn map_sent_code_payment_required(pay: &tl::types::auth::SentCodePaymentRequired) -> TmError {
+    TmError::AuthRequired(format!(
+        "Telegram requires paid SMS verification ({} {}) for this phone number; use QR code login instead",
+        pay.amount, pay.currency
+    ))
 }
 
 fn resolve_file_migrate(
@@ -1790,20 +2349,282 @@ async fn read_exact_or_eof<'a>(
     Ok(buf)
 }
 
-fn unpack_messages_list(res: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
-    match res {
-        tl::enums::messages::Messages::Messages(m) => m.messages,
-        tl::enums::messages::Messages::Slice(m) => m.messages,
-        tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
-        tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+fn channel_peer_info(ch: &tl::types::Channel, access_hash: i64) -> PeerInfo {
+    let kind = if ch.megagroup {
+        ChannelKind::Megagroup
+    } else if ch.gigagroup {
+        ChannelKind::Gigagroup
+    } else {
+        ChannelKind::Broadcast
+    };
+    PeerInfo::Channel {
+        id: ch.id,
+        auth: Some(PeerAuth::from_hash(access_hash)),
+        kind: Some(kind),
     }
 }
 
-fn extract_doc_from_message(message: &tl::enums::Message) -> Option<UploadedDoc> {
-    let tl::enums::Message::Message(msg) = message else {
-        return None;
+fn channel_can_post(ch: &tl::types::Channel) -> bool {
+    if ch.left {
+        return false;
+    }
+    if ch.creator {
+        return true;
+    }
+    if let Some(tl::enums::ChatAdminRights::Rights(rights)) = &ch.admin_rights {
+        return ch.megagroup || ch.gigagroup || rights.post_messages;
+    }
+    if ch.megagroup || ch.gigagroup {
+        let is_restricted = |br: &Option<tl::enums::ChatBannedRights>| {
+            matches!(
+                br,
+                Some(tl::enums::ChatBannedRights::Rights(r))
+                    if r.view_messages || r.send_messages || r.send_media || r.send_docs
+            )
+        };
+        return !is_restricted(&ch.banned_rights) && !is_restricted(&ch.default_banned_rights);
+    }
+    false
+}
+
+fn channel_info_from_tl(ch: &tl::types::Channel, access_hash: i64) -> ChannelInfo {
+    ChannelInfo {
+        channel_id: ch.id,
+        access_hash,
+        title: ch.title.clone(),
+        username: ch.username.clone(),
+        is_broadcast: ch.broadcast,
+        is_megagroup: ch.megagroup,
+        is_creator: ch.creator,
+        can_post: channel_can_post(ch),
+    }
+}
+
+fn collect_dialog_page_peers(
+    chats: &[tl::enums::Chat],
+    users: &[tl::enums::User],
+    channel_hashes: &mut HashMap<i64, i64>,
+    chat_ids: &mut HashSet<i64>,
+    user_hashes: &mut HashMap<i64, i64>,
+    channels_by_id: &mut HashMap<i64, ChannelInfo>,
+    peer_infos: &mut Vec<PeerInfo>,
+) {
+    for chat in chats {
+        match chat {
+            tl::enums::Chat::Channel(ch) => {
+                // Skip `min: true` constructors (forwarded-message references with stripped
+                // rights and min access_hash that fail with CHANNEL_INVALID on RPCs).
+                if ch.min {
+                    continue;
+                }
+                if let Some(access_hash) = ch.access_hash {
+                    channel_hashes.insert(ch.id, access_hash);
+                    if !ch.left {
+                        peer_infos.push(channel_peer_info(ch, access_hash));
+                        channels_by_id.insert(ch.id, channel_info_from_tl(ch, access_hash));
+                    }
+                }
+            }
+            tl::enums::Chat::ChannelForbidden(ch) => {
+                channel_hashes.entry(ch.id).or_insert(ch.access_hash);
+            }
+            tl::enums::Chat::Chat(ch) => {
+                chat_ids.insert(ch.id);
+            }
+            tl::enums::Chat::Forbidden(ch) => {
+                chat_ids.insert(ch.id);
+            }
+            _ => {}
+        }
+    }
+    for user in users {
+        if let tl::enums::User::User(u) = user
+            && !u.min
+        {
+            user_hashes.insert(u.id, u.access_hash.unwrap_or(0));
+        }
+    }
+}
+
+fn peer_key(peer: &tl::enums::Peer) -> (u8, i64) {
+    match peer {
+        tl::enums::Peer::User(u) => (0, u.user_id),
+        tl::enums::Peer::Chat(c) => (1, c.chat_id),
+        tl::enums::Peer::Channel(c) => (2, c.channel_id),
+    }
+}
+
+fn peer_matches(a: &tl::enums::Peer, b: &tl::enums::Peer) -> bool {
+    peer_key(a) == peer_key(b)
+}
+
+fn message_peer_matches(msg: &tl::enums::Message, target: &tl::enums::Peer) -> bool {
+    match msg {
+        tl::enums::Message::Message(m) => peer_matches(&m.peer_id, target),
+        tl::enums::Message::Service(s) => peer_matches(&s.peer_id, target),
+        tl::enums::Message::Empty(e) => e.peer_id.as_ref().is_some_and(|p| peer_matches(p, target)),
+    }
+}
+
+fn message_date(msg: &tl::enums::Message) -> Option<i32> {
+    match msg {
+        tl::enums::Message::Message(m) => Some(m.date),
+        tl::enums::Message::Service(s) => Some(s.date),
+        tl::enums::Message::Empty(_) => None,
+    }
+}
+
+fn resolve_input_peer(
+    peer: &tl::enums::Peer,
+    channel_hashes: &HashMap<i64, i64>,
+    chat_ids: &HashSet<i64>,
+    user_hashes: &HashMap<i64, i64>,
+) -> Option<tl::enums::InputPeer> {
+    match peer {
+        tl::enums::Peer::Channel(pc) => channel_hashes.get(&pc.channel_id).map(|&access_hash| {
+            tl::types::InputPeerChannel {
+                channel_id: pc.channel_id,
+                access_hash,
+            }
+            .into()
+        }),
+        tl::enums::Peer::Chat(pc) => chat_ids
+            .contains(&pc.chat_id)
+            .then(|| tl::types::InputPeerChat { chat_id: pc.chat_id }.into()),
+        tl::enums::Peer::User(pu) => user_hashes.get(&pu.user_id).map(|&access_hash| {
+            tl::types::InputPeerUser {
+                user_id: pu.user_id,
+                access_hash,
+            }
+            .into()
+        }),
+    }
+}
+
+fn extract_next_dialogs_cursor(
+    dialogs: &[tl::enums::Dialog],
+    messages: &[tl::enums::Message],
+    channel_hashes: &HashMap<i64, i64>,
+    chat_ids: &HashSet<i64>,
+    user_hashes: &HashMap<i64, i64>,
+    prev_offset_date: i32,
+) -> Option<(i32, i32, tl::enums::InputPeer, (u8, i64))> {
+    for dialog in dialogs.iter().rev() {
+        let tl::enums::Dialog::Dialog(d) = dialog else {
+            continue;
+        };
+        let Some(input_peer) = resolve_input_peer(&d.peer, channel_hashes, chat_ids, user_hashes)
+        else {
+            continue;
+        };
+        let date = messages
+            .iter()
+            .find(|m| m.id() == d.top_message && message_peer_matches(m, &d.peer))
+            .and_then(message_date)
+            .or_else(|| {
+                messages
+                    .iter()
+                    .find(|m| m.id() == d.top_message)
+                    .and_then(message_date)
+            })
+            .unwrap_or(prev_offset_date);
+        return Some((date, d.top_message, input_peer, peer_key(&d.peer)));
+    }
+    None
+}
+
+fn unpack_messages_list(res: tl::enums::messages::Messages) -> (Vec<tl::enums::Message>, bool) {
+    match res {
+        tl::enums::messages::Messages::Messages(m) => (m.messages, true),
+        tl::enums::messages::Messages::Slice(m) => (m.messages, false),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, false),
+        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), true),
+    }
+}
+
+fn should_stop_history_pagination(
+    is_complete: bool,
+    min_seen: i32,
+    min_id: i32,
+    offset_id: i32,
+) -> bool {
+    is_complete
+        || min_seen == i32::MAX
+        || min_seen <= min_id.saturating_add(1)
+        || (offset_id > 0 && min_seen >= offset_id)
+}
+
+async fn paginate_channel_docs<F, Fut, S>(
+    filter: &ListDocsFilter,
+    max_pages: usize,
+    mut fetch_page: F,
+    mut on_doc_seen: S,
+) -> Result<Vec<UploadedDoc>>
+where
+    F: FnMut(i32, i32) -> Fut,
+    Fut: Future<Output = Result<tl::enums::messages::Messages>>,
+    S: FnMut(&UploadedDoc),
+{
+    let mut results = Vec::new();
+    let mut offset_id = if filter.max_msg_id > 0 {
+        i32::try_from(filter.max_msg_id)
+            .unwrap_or(i32::MAX)
+            .saturating_add(1)
+    } else {
+        0
     };
-    let Some(tl::enums::MessageMedia::Document(media_doc)) = &msg.media else {
+    let min_id = i32::try_from(filter.min_msg_id.max(0)).unwrap_or(i32::MAX);
+
+    for _page in 0..max_pages {
+        let resp = fetch_page(offset_id, min_id).await?;
+        let (messages, is_complete) = unpack_messages_list(resp);
+        if messages.is_empty() {
+            break;
+        }
+
+        let mut min_seen = i32::MAX;
+        for msg in &messages {
+            let id = msg.id();
+            if id < min_seen {
+                min_seen = id;
+            }
+            if let Some(doc) = extract_doc_from_message(msg) {
+                on_doc_seen(&doc);
+                if doc.msg_id <= filter.min_msg_id {
+                    continue;
+                }
+                if filter.max_msg_id > 0 && doc.msg_id > filter.max_msg_id {
+                    continue;
+                }
+                if let Some(prefix) = &filter.prefix
+                    && !doc.file_name.starts_with(prefix)
+                    && !doc.caption.starts_with(prefix)
+                {
+                    continue;
+                }
+                results.push(doc);
+                if filter.limit > 0 && results.len() >= filter.limit {
+                    return Ok(results);
+                }
+            }
+        }
+
+        if should_stop_history_pagination(is_complete, min_seen, min_id, offset_id) {
+            break;
+        }
+        offset_id = min_seen;
+    }
+
+    Ok(results)
+}
+
+fn extract_doc_from_media(
+    msg_id: i64,
+    date: i64,
+    caption: String,
+    media: Option<&tl::enums::MessageMedia>,
+) -> Option<UploadedDoc> {
+    let Some(tl::enums::MessageMedia::Document(media_doc)) = media else {
         return None;
     };
     let Some(tl::enums::Document::Document(doc)) = &media_doc.document else {
@@ -1819,28 +2640,67 @@ fn extract_doc_from_message(message: &tl::enums::Message) -> Option<UploadedDoc>
         .unwrap_or_default();
 
     Some(UploadedDoc {
-        msg_id: i64::from(msg.id),
+        msg_id,
         file_id: doc.id,
         access_hash: doc.access_hash,
         dc_id: doc.dc_id,
         file_ref: doc.file_reference.clone(),
         size: doc.size.max(0) as u64,
         file_name,
-        caption: msg.message.clone(),
+        caption,
         mime_type: doc.mime_type.clone(),
-        date: i64::from(msg.date),
+        date,
     })
+}
+
+fn extract_doc_from_message(message: &tl::enums::Message) -> Option<UploadedDoc> {
+    let tl::enums::Message::Message(msg) = message else {
+        return None;
+    };
+    extract_doc_from_media(
+        i64::from(msg.id),
+        i64::from(msg.date),
+        msg.message.clone(),
+        msg.media.as_ref(),
+    )
+}
+
+#[derive(Debug, Default)]
+struct ExtractedForwardedDocs {
+    docs: HashMap<i64, UploadedDoc>,
+    /// `(src_id, dst_msg_id)` pairs resolved to a destination message ID whose document
+    /// payload was omitted from `Updates` and must be fetched via `channels.getMessages`.
+    missing_dst_ids: Vec<(i64, i64)>,
 }
 
 fn extract_forwarded_docs(
     updates: tl::enums::Updates,
     src_ids: &[i32],
     random_ids: &[i64],
-) -> HashMap<i64, UploadedDoc> {
+) -> ExtractedForwardedDocs {
     let list = match updates {
         tl::enums::Updates::Updates(u) => u.updates,
         tl::enums::Updates::Combined(u) => u.updates,
-        _ => return HashMap::new(),
+        tl::enums::Updates::UpdateShort(u) => vec![u.update],
+        tl::enums::Updates::UpdateShortSentMessage(s) => {
+            let mut res = ExtractedForwardedDocs::default();
+            if src_ids.len() == 1 {
+                let src_id = i64::from(src_ids[0]);
+                let dst_id = i64::from(s.id);
+                if let Some(doc) = extract_doc_from_media(
+                    dst_id,
+                    i64::from(s.date),
+                    String::new(),
+                    s.media.as_ref(),
+                ) {
+                    res.docs.insert(src_id, doc);
+                } else if dst_id > 0 {
+                    res.missing_dst_ids.push((src_id, dst_id));
+                }
+            }
+            return res;
+        }
+        _ => return ExtractedForwardedDocs::default(),
     };
 
     let mut rnd_to_dst = HashMap::new();
@@ -1864,22 +2724,27 @@ fn extract_forwarded_docs(
         }
     }
 
-    let mut out = HashMap::new();
+    let mut res = ExtractedForwardedDocs::default();
     for (&src_id, &rnd) in src_ids.iter().zip(random_ids.iter()) {
-        if let Some(dst_id) = rnd_to_dst.get(&rnd)
-            && let Some(doc) = dst_to_doc.remove(dst_id)
-        {
-            out.insert(i64::from(src_id), doc);
+        if let Some(&dst_id) = rnd_to_dst.get(&rnd) {
+            if let Some(doc) = dst_to_doc.remove(&dst_id) {
+                res.docs.insert(i64::from(src_id), doc);
+            } else if dst_id > 0 {
+                res.missing_dst_ids.push((i64::from(src_id), dst_id));
+            }
         }
     }
 
-    // Fallback when Telegram emits a single NewChannelMessage without Update::MessageId.
-    if out.is_empty() && src_ids.len() == 1 && dst_to_doc.len() == 1
+    // Fallback when Telegram emits a single NewChannelMessage/NewMessage without Update::MessageId.
+    if res.docs.is_empty()
+        && res.missing_dst_ids.is_empty()
+        && src_ids.len() == 1
+        && dst_to_doc.len() == 1
         && let Some((_, doc)) = dst_to_doc.into_iter().next()
     {
-        out.insert(i64::from(src_ids[0]), doc);
+        res.docs.insert(i64::from(src_ids[0]), doc);
     }
-    out
+    res
 }
 
 fn user_to_info(user: &grammers_client::peer::User) -> AuthUserInfo {
@@ -1951,6 +2816,60 @@ fn resolve_grammers_proxy_url(proxy: &str) -> Result<String> {
             parsed.redacted_url(),
             unsupported
         ))),
+    }
+}
+
+fn set_state_if_not_disconnected(
+    target: ConnectionState,
+) -> impl FnOnce(&ConnectionState) -> Option<ConnectionState> {
+    move |cur| (*cur != ConnectionState::Disconnected).then_some(target)
+}
+
+fn is_network_invocation_error(err: &InvocationError) -> bool {
+    matches!(
+        err,
+        InvocationError::Io(_) | InvocationError::Transport(_) | InvocationError::Dropped(_)
+    )
+}
+
+fn next_state_on_rpc_ok(current: &ConnectionState, op_name: &str) -> Option<ConnectionState> {
+    if op_name.starts_with("auth.") || op_name == "account.getPassword" {
+        return None;
+    }
+    match current {
+        ConnectionState::Connecting
+        | ConnectionState::Reconnecting
+        | ConnectionState::Error(_) => Some(ConnectionState::Connected),
+        ConnectionState::Connected
+        | ConnectionState::Unauthorized
+        | ConnectionState::Disconnected => None,
+    }
+}
+
+fn next_state_on_rpc_network_err(
+    current: &ConnectionState,
+    message: String,
+) -> Option<ConnectionState> {
+    match current {
+        ConnectionState::Connected
+        | ConnectionState::Connecting
+        | ConnectionState::Reconnecting
+        | ConnectionState::Error(_) => Some(ConnectionState::Error(message)),
+        ConnectionState::Unauthorized | ConnectionState::Disconnected => None,
+    }
+}
+
+fn next_state_on_auth_probe(
+    current: &ConnectionState,
+    outcome: std::result::Result<bool, String>,
+) -> Option<ConnectionState> {
+    if *current == ConnectionState::Disconnected {
+        return None;
+    }
+    match outcome {
+        Ok(true) => Some(ConnectionState::Connected),
+        Ok(false) => Some(ConnectionState::Unauthorized),
+        Err(msg) => Some(ConnectionState::Error(msg)),
     }
 }
 
@@ -2123,13 +3042,139 @@ mod tests {
             seq: 0,
         });
 
-        let mapped = extract_forwarded_docs(updates, &[10, 20], &[111, 222]);
+        let extracted = extract_forwarded_docs(updates, &[10, 20], &[111, 222]);
+        assert!(extracted.missing_dst_ids.is_empty());
+        let mapped = extracted.docs;
         assert_eq!(mapped.len(), 2);
         assert_eq!(mapped[&10].msg_id, 501);
         assert_eq!(mapped[&10].file_id, 9001);
         assert_eq!(mapped[&10].file_name, "pack-a.bin");
         assert_eq!(mapped[&20].msg_id, 502);
         assert_eq!(mapped[&20].file_id, 9002);
+
+        // Update::MessageId without embedded NewChannelMessage records missing_dst_ids for fallback.
+        let id_only = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::types::UpdateMessageId {
+                    id: 601,
+                    random_id: 333,
+                }
+                .into(),
+                tl::types::UpdateMessageId {
+                    id: 602,
+                    random_id: 444,
+                }
+                .into(),
+                tl::types::UpdateNewChannelMessage {
+                    message: make_msg(601, 9101, "present.bin"),
+                    pts: 3,
+                    pts_count: 1,
+                }
+                .into(),
+            ],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1_700_000_000,
+            seq: 0,
+        });
+        let partial = extract_forwarded_docs(id_only, &[30, 40], &[333, 444]);
+        assert_eq!(partial.docs.len(), 1);
+        assert_eq!(partial.docs[&30].msg_id, 601);
+        assert_eq!(partial.missing_dst_ids, vec![(40, 602)]);
+
+        // Updates::UpdateShort with NewChannelMessage resolves directly.
+        let short_msg = tl::enums::Updates::UpdateShort(tl::types::UpdateShort {
+            update: tl::types::UpdateNewChannelMessage {
+                message: make_msg(701, 9201, "short.bin"),
+                pts: 4,
+                pts_count: 1,
+            }
+            .into(),
+            date: 1_700_000_000,
+        });
+        let from_short = extract_forwarded_docs(short_msg, &[0], &[555]);
+        assert_eq!(from_short.docs.len(), 1);
+        assert_eq!(from_short.docs[&0].msg_id, 701);
+        assert!(from_short.missing_dst_ids.is_empty());
+
+        // Updates::UpdateShort with Update::MessageId falls back via missing_dst_ids.
+        let short_id = tl::enums::Updates::UpdateShort(tl::types::UpdateShort {
+            update: tl::types::UpdateMessageId {
+                id: 702,
+                random_id: 666,
+            }
+            .into(),
+            date: 1_700_000_000,
+        });
+        let from_short_id = extract_forwarded_docs(short_id, &[0], &[666]);
+        assert!(from_short_id.docs.is_empty());
+        assert_eq!(from_short_id.missing_dst_ids, vec![(0, 702)]);
+
+        // Updates::UpdateShortSentMessage with embedded document extracts directly.
+        let short_sent_with_doc =
+            tl::enums::Updates::UpdateShortSentMessage(tl::types::UpdateShortSentMessage {
+                out: true,
+                id: 801,
+                pts: 5,
+                pts_count: 1,
+                date: 1_700_000_123,
+                media: Some(
+                    tl::types::MessageMediaDocument {
+                        nopremium: false,
+                        spoiler: false,
+                        video: false,
+                        round: false,
+                        voice: false,
+                        document: Some(
+                            tl::types::Document {
+                                id: 9301,
+                                access_hash: 9311,
+                                file_reference: vec![9, 8, 7],
+                                date: 1_700_000_123,
+                                mime_type: "application/octet-stream".into(),
+                                size: 8192,
+                                thumbs: None,
+                                video_thumbs: None,
+                                dc_id: 4,
+                                attributes: vec![tl::types::DocumentAttributeFilename {
+                                    file_name: "sent-short.bin".into(),
+                                }
+                                .into()],
+                            }
+                            .into(),
+                        ),
+                        alt_documents: None,
+                        video_cover: None,
+                        video_timestamp: None,
+                        ttl_seconds: None,
+                    }
+                    .into(),
+                ),
+                entities: None,
+                ttl_period: None,
+            });
+        let from_sent_doc = extract_forwarded_docs(short_sent_with_doc, &[0], &[777]);
+        assert_eq!(from_sent_doc.docs.len(), 1);
+        assert_eq!(from_sent_doc.docs[&0].msg_id, 801);
+        assert_eq!(from_sent_doc.docs[&0].file_id, 9301);
+        assert_eq!(from_sent_doc.docs[&0].file_name, "sent-short.bin");
+        assert!(from_sent_doc.missing_dst_ids.is_empty());
+
+        // Updates::UpdateShortSentMessage without media falls back via missing_dst_ids.
+        let short_sent_no_media =
+            tl::enums::Updates::UpdateShortSentMessage(tl::types::UpdateShortSentMessage {
+                out: true,
+                id: 802,
+                pts: 6,
+                pts_count: 1,
+                date: 1_700_000_124,
+                media: None,
+                entities: None,
+                ttl_period: None,
+            });
+        let from_sent_empty = extract_forwarded_docs(short_sent_no_media, &[0], &[888]);
+        assert!(from_sent_empty.docs.is_empty());
+        assert_eq!(from_sent_empty.missing_dst_ids, vec![(0, 802)]);
     }
 
     #[tokio::test]
@@ -2410,5 +3455,890 @@ mod tests {
         assert!(resolve_grammers_proxy_url("socks5://alice:p%40ss@127.0.0.1:1080").is_err());
         let long = "x".repeat(256);
         assert!(resolve_grammers_proxy_url(&format!("socks5://{long}:pw@127.0.0.1:1080")).is_err());
+    }
+
+    fn make_tl_channel(id: i64, access_hash: i64, title: &str) -> tl::types::Channel {
+        tl::types::Channel {
+            creator: false,
+            left: false,
+            broadcast: true,
+            verified: false,
+            megagroup: false,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            in_news: false,
+            forum_sidebar: false,
+            id,
+            access_hash: Some(access_hash),
+            title: title.to_string(),
+            username: None,
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 1_700_000_000,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+            pinned_msg_id: None,
+        }
+    }
+
+    fn make_tl_dialog(peer: tl::enums::Peer, top_message: i32) -> tl::enums::Dialog {
+        tl::enums::Dialog::Dialog(tl::types::Dialog {
+            pinned: false,
+            unread_mark: false,
+            view_forum_as_messages: false,
+            peer,
+            top_message,
+            read_inbox_max_id: 0,
+            read_outbox_max_id: 0,
+            unread_count: 0,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            notify_settings: tl::types::PeerNotifySettings {
+                show_previews: None,
+                silent: None,
+                mute_until: None,
+                ios_sound: None,
+                android_sound: None,
+                other_sound: None,
+                stories_muted: None,
+                stories_hide_sender: None,
+                stories_ios_sound: None,
+                stories_android_sound: None,
+                stories_other_sound: None,
+            }
+            .into(),
+            pts: None,
+            draft: None,
+            folder_id: None,
+            ttl_period: None,
+        })
+    }
+
+    #[test]
+    fn channel_can_post_and_left_filtering() {
+        let mut ch = make_tl_channel(100, 123, "Read Only Broadcast");
+        assert!(!channel_can_post(&ch));
+
+        ch.creator = true;
+        assert!(channel_can_post(&ch));
+        ch.left = true;
+        assert!(!channel_can_post(&ch));
+
+        ch.left = false;
+        ch.creator = false;
+        ch.admin_rights = Some(
+            tl::types::ChatAdminRights {
+                change_info: false,
+                post_messages: true,
+                edit_messages: false,
+                delete_messages: false,
+                ban_users: false,
+                invite_users: false,
+                pin_messages: false,
+                add_admins: false,
+                anonymous: false,
+                manage_call: false,
+                other: false,
+                manage_topics: false,
+                post_stories: false,
+                edit_stories: false,
+                delete_stories: false,
+                manage_direct_messages: false,
+                manage_ranks: false,
+                manage_linked_peers: false,
+                manage_welcome_messages: false,
+            }
+            .into(),
+        );
+        assert!(channel_can_post(&ch));
+
+        if let Some(tl::enums::ChatAdminRights::Rights(ref mut r)) = ch.admin_rights {
+            r.post_messages = false;
+        }
+        assert!(!channel_can_post(&ch));
+
+        let mut group = make_tl_channel(200, 456, "Megagroup");
+        group.broadcast = false;
+        group.megagroup = true;
+        assert!(channel_can_post(&group));
+        group.default_banned_rights = Some(
+            tl::types::ChatBannedRights {
+                view_messages: false,
+                send_messages: true,
+                send_media: false,
+                send_stickers: false,
+                send_gifs: false,
+                send_games: false,
+                send_inline: false,
+                embed_links: false,
+                send_polls: false,
+                change_info: false,
+                invite_users: false,
+                pin_messages: false,
+                manage_topics: false,
+                send_photos: false,
+                send_videos: false,
+                send_roundvideos: false,
+                send_audios: false,
+                send_voices: false,
+                send_docs: false,
+                send_plain: false,
+                edit_rank: false,
+                send_reactions: false,
+                manage_linked_peers: false,
+                until_date: 0,
+            }
+            .into(),
+        );
+        assert!(!channel_can_post(&group));
+
+        let mut left_ch = make_tl_channel(300, 789, "Left Channel");
+        left_ch.left = true;
+        let mut min_overwrite = make_tl_channel(100, 999999, "Min Copy");
+        min_overwrite.min = true;
+        min_overwrite.creator = false;
+        let mut min_only = make_tl_channel(400, 888888, "Forwarded Min Channel");
+        min_only.min = true;
+        let mut ch_hashes = HashMap::new();
+        let mut chat_ids = HashSet::new();
+        let mut user_hashes = HashMap::from([(7i64, 111_222_333i64)]);
+        let mut by_id = HashMap::new();
+        let mut peers = Vec::new();
+        let min_user = tl::enums::User::User(tl::types::User {
+            is_self: false,
+            contact: false,
+            mutual_contact: false,
+            deleted: false,
+            bot: false,
+            bot_chat_history: false,
+            bot_nochats: false,
+            verified: false,
+            restricted: false,
+            min: true,
+            bot_inline_geo: false,
+            support: false,
+            scam: false,
+            apply_min_photo: false,
+            fake: false,
+            bot_attach_menu: false,
+            premium: false,
+            attach_menu_enabled: false,
+            bot_can_edit: false,
+            close_friend: false,
+            stories_hidden: false,
+            stories_unavailable: false,
+            contact_require_premium: false,
+            bot_business: false,
+            bot_has_main_app: false,
+            bot_forum_view: false,
+            bot_forum_can_manage_topics: false,
+            bot_can_manage_bots: false,
+            bot_guestchat: false,
+            bot_guard: false,
+            bot_forum_sidebar: false,
+            id: 7,
+            access_hash: Some(555_555),
+            first_name: Some("Min".into()),
+            last_name: None,
+            username: None,
+            phone: None,
+            photo: None,
+            status: None,
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        });
+        collect_dialog_page_peers(
+            &[
+                tl::enums::Chat::Channel(ch),
+                tl::enums::Chat::Channel(left_ch),
+                tl::enums::Chat::Channel(min_overwrite),
+                tl::enums::Chat::Channel(min_only),
+            ],
+            &[min_user],
+            &mut ch_hashes,
+            &mut chat_ids,
+            &mut user_hashes,
+            &mut by_id,
+            &mut peers,
+        );
+        assert!(by_id.contains_key(&100));
+        assert_eq!(by_id.get(&100).unwrap().access_hash, 123);
+        assert_eq!(by_id.get(&100).unwrap().title, "Read Only Broadcast");
+        assert!(!by_id.contains_key(&300));
+        assert!(!by_id.contains_key(&400));
+        assert!(!ch_hashes.contains_key(&400));
+        assert_eq!(ch_hashes.get(&100), Some(&123));
+        // Left channel hash is still retained for pagination cursor resolution.
+        assert_eq!(ch_hashes.get(&300), Some(&789));
+        // Min channel must not enter peer_infos either.
+        assert_eq!(peers.len(), 1);
+        // Min user must not overwrite existing full user hash.
+        assert_eq!(user_hashes.get(&7), Some(&111_222_333));
+    }
+
+    #[test]
+    fn extract_next_dialogs_cursor_handles_folder_service_peer_collision_and_fallback() {
+        let ch_peer: tl::enums::Peer = tl::types::PeerChannel { channel_id: 42 }.into();
+        let user_peer: tl::enums::Peer = tl::types::PeerUser { user_id: 7 }.into();
+        let missing_peer: tl::enums::Peer = tl::types::PeerChannel { channel_id: 999 }.into();
+
+        let dialogs = vec![
+            make_tl_dialog(ch_peer.clone(), 10),
+            // Unresolvable peer at the end should be skipped in favor of channel 42.
+            make_tl_dialog(missing_peer, 11),
+            // Archived folder row at the tail must NOT abort pagination.
+            tl::enums::Dialog::Folder(tl::types::DialogFolder {
+                pinned: false,
+                folder: tl::types::Folder {
+                    autofill_new_broadcasts: false,
+                    autofill_public_groups: false,
+                    autofill_new_correspondents: false,
+                    id: 1,
+                    title: "Archived".into(),
+                    photo: None,
+                }
+                .into(),
+                peer: tl::types::PeerChannel { channel_id: 42 }.into(),
+                top_message: 99,
+                unread_muted_peers_count: 0,
+                unread_unmuted_peers_count: 0,
+                unread_muted_messages_count: 0,
+                unread_unmuted_messages_count: 0,
+            }),
+        ];
+
+        // Colliding msg id 10: user message has wrong date 111, channel service msg has date 222.
+        let messages = vec![
+            tl::enums::Message::Message(tl::types::Message {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                silent: false,
+                post: false,
+                from_scheduled: false,
+                legacy: false,
+                edit_hide: false,
+                pinned: false,
+                noforwards: false,
+                invert_media: false,
+                offline: false,
+                video_processing_pending: false,
+                paid_suggested_post_stars: false,
+                paid_suggested_post_ton: false,
+                id: 10,
+                from_id: None,
+                from_boosts_applied: None,
+                from_rank: None,
+                peer_id: user_peer,
+                saved_peer_id: None,
+                fwd_from: None,
+                via_bot_id: None,
+                via_business_bot_id: None,
+                reply_to: None,
+                date: 111,
+                message: "dm".into(),
+                media: None,
+                reply_markup: None,
+                entities: None,
+                views: None,
+                forwards: None,
+                replies: None,
+                edit_date: None,
+                post_author: None,
+                grouped_id: None,
+                reactions: None,
+                restriction_reason: None,
+                ttl_period: None,
+                quick_reply_shortcut_id: None,
+                effect: None,
+                factcheck: None,
+                report_delivery_until_date: None,
+                paid_message_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                summary_from_language: None,
+                guestchat_via_from: None,
+                rich_message: None,
+            }),
+            tl::enums::Message::Service(tl::types::MessageService {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                reactions_are_possible: false,
+                silent: false,
+                post: true,
+                legacy: false,
+                id: 10,
+                from_id: None,
+                peer_id: ch_peer,
+                saved_peer_id: None,
+                reply_to: None,
+                date: 222,
+                action: tl::enums::MessageAction::Empty,
+                reactions: None,
+                ttl_period: None,
+            }),
+        ];
+
+        let ch_hashes = HashMap::from([(42i64, 555_666_777_888_999_111i64)]);
+        let chat_ids = HashSet::new();
+        let user_hashes = HashMap::new();
+        let (date, id, peer, pkey) = extract_next_dialogs_cursor(
+            &dialogs,
+            &messages,
+            &ch_hashes,
+            &chat_ids,
+            &user_hashes,
+            0,
+        )
+        .expect("cursor should be extracted");
+        assert_eq!(date, 222);
+        assert_eq!(id, 10);
+        assert_eq!(pkey, (2, 42));
+        assert!(matches!(
+            peer,
+            tl::enums::InputPeer::Channel(c)
+                if c.channel_id == 42 && c.access_hash == 555_666_777_888_999_111
+        ));
+    }
+
+    #[test]
+    fn connection_state_transitions_handle_auth_network_and_shutdown() {
+        // Non-auth RPC success flips Connecting / Reconnecting / Error -> Connected.
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Connecting, "channels.getChannels"),
+            Some(ConnectionState::Connected)
+        );
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Reconnecting, "updates.getState"),
+            Some(ConnectionState::Connected)
+        );
+        assert_eq!(
+            next_state_on_rpc_ok(
+                &ConnectionState::Error("timeout".into()),
+                "messages.getDialogs"
+            ),
+            Some(ConnectionState::Connected)
+        );
+        // Pre-auth RPCs never mark the transport Connected.
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Connecting, "auth.exportLoginToken"),
+            None
+        );
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Error("io".into()), "auth.importAuthorization"),
+            None
+        );
+        // Disconnected / Unauthorized / Connected do not transition on RPC Ok.
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Disconnected, "updates.getState"),
+            None
+        );
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Unauthorized, "updates.getState"),
+            None
+        );
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Connected, "updates.getState"),
+            None
+        );
+
+        // Network error transitions Connected / Connecting / Reconnecting / Error -> Error(msg).
+        assert_eq!(
+            next_state_on_rpc_network_err(&ConnectionState::Connected, "reset".into()),
+            Some(ConnectionState::Error("reset".into()))
+        );
+        assert_eq!(
+            next_state_on_rpc_network_err(&ConnectionState::Connecting, "unreachable".into()),
+            Some(ConnectionState::Error("unreachable".into()))
+        );
+        assert_eq!(
+            next_state_on_rpc_network_err(&ConnectionState::Reconnecting, "eof".into()),
+            Some(ConnectionState::Error("eof".into()))
+        );
+        assert_eq!(
+            next_state_on_rpc_network_err(&ConnectionState::Error("old".into()), "new".into()),
+            Some(ConnectionState::Error("new".into()))
+        );
+        // Disconnected / Unauthorized never get overwritten by network errors.
+        assert_eq!(
+            next_state_on_rpc_network_err(&ConnectionState::Disconnected, "dropped".into()),
+            None
+        );
+        assert_eq!(
+            next_state_on_rpc_network_err(&ConnectionState::Unauthorized, "dropped".into()),
+            None
+        );
+        // Recovery after network error succeeds cleanly.
+        let after_err =
+            next_state_on_rpc_network_err(&ConnectionState::Connected, "reset".into()).unwrap();
+        assert_eq!(
+            next_state_on_rpc_ok(&after_err, "updates.getState"),
+            Some(ConnectionState::Connected)
+        );
+
+        // Auth probe updates state appropriately unless Disconnected.
+        assert_eq!(
+            next_state_on_auth_probe(&ConnectionState::Connecting, Ok(true)),
+            Some(ConnectionState::Connected)
+        );
+        assert_eq!(
+            next_state_on_auth_probe(&ConnectionState::Error("net".into()), Ok(true)),
+            Some(ConnectionState::Connected)
+        );
+        assert_eq!(
+            next_state_on_auth_probe(&ConnectionState::Connected, Ok(false)),
+            Some(ConnectionState::Unauthorized)
+        );
+        assert_eq!(
+            next_state_on_auth_probe(&ConnectionState::Connected, Err("io".into())),
+            Some(ConnectionState::Error("io".into()))
+        );
+        assert_eq!(
+            next_state_on_auth_probe(&ConnectionState::Disconnected, Ok(true)),
+            None
+        );
+        assert_eq!(
+            next_state_on_auth_probe(&ConnectionState::Disconnected, Err("dropped".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn is_network_invocation_error_classifies_only_connectivity_failures() {
+        assert!(is_network_invocation_error(&InvocationError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
+        assert!(is_network_invocation_error(&InvocationError::Dropped(
+            "runner stopped"
+        )));
+        assert!(!is_network_invocation_error(&InvocationError::Rpc(
+            grammers_mtsender::RpcError {
+                code: 400,
+                name: "CHANNEL_INVALID".into(),
+                value: None,
+                caused_by: None,
+            }
+        )));
+        assert!(!is_network_invocation_error(&InvocationError::Rpc(
+            grammers_mtsender::RpcError {
+                code: 420,
+                name: "FLOOD_WAIT".into(),
+                value: Some(5),
+                caused_by: None,
+            }
+        )));
+    }
+
+    fn make_test_doc_message(msg_id: i32, doc_id: i64, name: &str) -> tl::enums::Message {
+        tl::enums::Message::Message(tl::types::Message {
+            out: true,
+            mentioned: false,
+            media_unread: false,
+            silent: true,
+            post: true,
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            id: msg_id,
+            from_id: None,
+            from_boosts_applied: None,
+            from_rank: None,
+            peer_id: tl::types::PeerChannel { channel_id: 999 }.into(),
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            guestchat_via_from: None,
+            reply_to: None,
+            date: 1_700_000_000 + msg_id,
+            message: name.to_string(),
+            media: Some(
+                tl::types::MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: false,
+                    round: false,
+                    voice: false,
+                    document: Some(
+                        tl::types::Document {
+                            id: doc_id,
+                            access_hash: doc_id + 100,
+                            file_reference: vec![1, 2, 3],
+                            date: 1_700_000_000 + msg_id,
+                            mime_type: "application/octet-stream".into(),
+                            size: 1024,
+                            thumbs: None,
+                            video_thumbs: None,
+                            dc_id: 5,
+                            attributes: vec![tl::types::DocumentAttributeFilename {
+                                file_name: name.to_string(),
+                            }
+                            .into()],
+                        }
+                        .into(),
+                    ),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                }
+                .into(),
+            ),
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            rich_message: None,
+        })
+    }
+
+    fn make_channel_messages_page(messages: Vec<tl::enums::Message>) -> tl::enums::messages::Messages {
+        tl::enums::messages::Messages::ChannelMessages(tl::types::messages::ChannelMessages {
+            inexact: false,
+            pts: 1,
+            count: 500,
+            offset_id_offset: None,
+            messages,
+            topics: Vec::new(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn channel_history_pagination_continues_past_short_pages_with_deleted_holes() {
+        // Verify unpack_messages_list completeness flags across all variants.
+        let (_, complete_full) = unpack_messages_list(tl::enums::messages::Messages::Messages(
+            tl::types::messages::Messages {
+                messages: Vec::new(),
+                topics: Vec::new(),
+                chats: Vec::new(),
+                users: Vec::new(),
+            },
+        ));
+        assert!(complete_full);
+
+        let (_, complete_not_mod) =
+            unpack_messages_list(tl::enums::messages::Messages::NotModified(
+                tl::types::messages::MessagesNotModified { count: 0 },
+            ));
+        assert!(complete_not_mod);
+
+        let (_, complete_slice) = unpack_messages_list(tl::enums::messages::Messages::Slice(
+            tl::types::messages::MessagesSlice {
+                inexact: false,
+                count: 50,
+                next_rate: None,
+                offset_id_offset: None,
+                search_flood: None,
+                messages: Vec::new(),
+                topics: Vec::new(),
+                chats: Vec::new(),
+                users: Vec::new(),
+            },
+        ));
+        assert!(!complete_slice);
+
+        let (_, complete_channel) = unpack_messages_list(make_channel_messages_page(Vec::new()));
+        assert!(!complete_channel);
+
+        // Simulate a channel with deleted holes: each ChannelMessages page returns far fewer
+        // than HISTORY_PAGE_SIZE (100) messages, yet older messages exist on subsequent pages.
+        let requested_offsets = Arc::new(Mutex::new(Vec::new()));
+        let offsets_ref = Arc::clone(&requested_offsets);
+        let seen_ids = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_ids);
+
+        let docs = paginate_channel_docs(
+            &ListDocsFilter::default(),
+            MAX_HISTORY_PAGES,
+            move |offset_id, _min_id| {
+                let offsets_ref = Arc::clone(&offsets_ref);
+                async move {
+                    offsets_ref.lock().unwrap().push(offset_id);
+                    let page = match offset_id {
+                        0 => make_channel_messages_page(vec![
+                            make_test_doc_message(150, 1150, "tm2-op-150.bin"),
+                            make_test_doc_message(120, 1120, "tm2-op-120.bin"),
+                        ]),
+                        120 => make_channel_messages_page(vec![
+                            make_test_doc_message(80, 1080, "tm2-op-080.bin"),
+                            make_test_doc_message(40, 1040, "tm2-op-040.bin"),
+                        ]),
+                        40 => make_channel_messages_page(vec![
+                            make_test_doc_message(10, 1010, "tm2-op-010.bin"),
+                        ]),
+                        _ => make_channel_messages_page(Vec::new()),
+                    };
+                    Ok(page)
+                }
+            },
+            |doc| {
+                seen_ref.lock().unwrap().push(doc.msg_id);
+            },
+        )
+        .await
+        .unwrap();
+
+        let ids: Vec<i64> = docs.iter().map(|d| d.msg_id).collect();
+        assert_eq!(ids, vec![150, 120, 80, 40, 10]);
+        assert_eq!(*seen_ids.lock().unwrap(), vec![150, 120, 80, 40, 10]);
+        assert_eq!(*requested_offsets.lock().unwrap(), vec![0, 120, 40, 10]);
+
+        // Stops immediately when min_seen reaches min_id + 1 (no redundant trailing RPC).
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_ref = Arc::clone(&calls);
+        let bounded = paginate_channel_docs(
+            &ListDocsFilter {
+                min_msg_id: 39,
+                ..ListDocsFilter::default()
+            },
+            MAX_HISTORY_PAGES,
+            move |_offset_id, _min_id| {
+                let calls_ref = Arc::clone(&calls_ref);
+                async move {
+                    *calls_ref.lock().unwrap() += 1;
+                    Ok(make_channel_messages_page(vec![
+                        make_test_doc_message(80, 2080, "op-80.bin"),
+                        make_test_doc_message(40, 2040, "op-40.bin"),
+                    ]))
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(*calls.lock().unwrap(), 1);
+
+        // Stops cleanly if server returns non-decreasing message IDs (prevents infinite loop).
+        let stuck_calls = Arc::new(Mutex::new(0usize));
+        let stuck_ref = Arc::clone(&stuck_calls);
+        let _ = paginate_channel_docs(
+            &ListDocsFilter::default(),
+            MAX_HISTORY_PAGES,
+            move |_offset_id, _min_id| {
+                let stuck_ref = Arc::clone(&stuck_ref);
+                async move {
+                    *stuck_ref.lock().unwrap() += 1;
+                    Ok(make_channel_messages_page(vec![
+                        make_test_doc_message(50, 3050, "stuck.bin"),
+                    ]))
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(*stuck_calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn qr_login_update_detection_and_poll_caching() {
+        let short_login = UpdatesLike::Updates(tl::enums::Updates::UpdateShort(
+            tl::types::UpdateShort {
+                update: tl::enums::Update::LoginToken,
+                date: 1_700_000_000,
+            },
+        ));
+        assert!(updates_like_has_login_token(&short_login));
+
+        let full_login = UpdatesLike::Updates(tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![tl::enums::Update::LoginToken],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1_700_000_000,
+            seq: 1,
+        }));
+        assert!(updates_like_has_login_token(&full_login));
+
+        let combined_login =
+            UpdatesLike::Updates(tl::enums::Updates::Combined(tl::types::UpdatesCombined {
+                updates: vec![tl::enums::Update::LoginToken],
+                users: Vec::new(),
+                chats: Vec::new(),
+                date: 1_700_000_000,
+                seq_start: 1,
+                seq: 1,
+            }));
+        assert!(updates_like_has_login_token(&combined_login));
+
+        let unrelated = UpdatesLike::Updates(tl::enums::Updates::TooLong);
+        assert!(!updates_like_has_login_token(&unrelated));
+        assert!(!updates_like_has_login_token(&UpdatesLike::ConnectionClosed));
+
+        let qr = build_qr_login_token(vec![1, 2, 3, 4], 1_700_000_030).unwrap();
+        // No cached token -> must invoke exportLoginToken.
+        assert!(qr_poll_needs_rpc(None, false, 1_700_000_000));
+        // Cached unexpired token with no Update::LoginToken -> do NOT spam exportLoginToken.
+        assert!(!qr_poll_needs_rpc(Some(&qr), false, 1_700_000_010));
+        assert!(!qr_poll_needs_rpc(Some(&qr), false, 1_700_000_029));
+        // Update::LoginToken arrived -> invoke immediately even before expiry.
+        assert!(qr_poll_needs_rpc(Some(&qr), true, 1_700_000_005));
+        // At or past expiry -> invoke to check completion / rotate.
+        assert!(qr_poll_needs_rpc(Some(&qr), false, 1_700_000_030));
+        assert!(qr_poll_needs_rpc(Some(&qr), false, 1_700_000_035));
+    }
+
+    #[tokio::test]
+    async fn doc_coords_cache_effective_dc_and_shutdown_cleans_updates_task() {
+        assert_eq!(resolve_effective_dc_id(0, 2), 2);
+        assert_eq!(resolve_effective_dc_id(-3, 5), 5);
+        assert_eq!(resolve_effective_dc_id(4, 2), 4);
+
+        let store = Arc::new(MemoryPersistence::new());
+        let cfg = GrammersConfig::new(AccountId::new(), 12345, "0123456789abcdef");
+        let tr = GrammersTransport::connect(cfg, store).await.unwrap();
+        assert!(tr.updates_task.lock().await.is_some());
+
+        let doc = UploadedDoc {
+            msg_id: 42,
+            file_id: 900_001,
+            access_hash: -123_456_789,
+            dc_id: 4,
+            file_ref: vec![0xaa, 0xbb, 0xcc],
+            size: 4096,
+            file_name: "blob.bin".into(),
+            caption: String::new(),
+            mime_type: "application/octet-stream".into(),
+            date: 1_700_000_000,
+        };
+        tr.store_doc_coords(777, &doc);
+        let cached = tr.cached_doc_coords(777, 42).expect("cached full coords");
+        assert_eq!(cached.file_id, 900_001);
+        assert_eq!(cached.access_hash, -123_456_789);
+        assert_eq!(cached.dc_id, 4);
+        assert_eq!(cached.file_ref, vec![0xaa, 0xbb, 0xcc]);
+
+        tr.shutdown().await;
+        assert!(tr.updates_task.lock().await.is_none());
+        assert_eq!(tr.connection_state(), ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn home_migrate_guard_and_foreign_dc_auth_epoch_coalescing() {
+        let mut visited = HashSet::from([2]);
+        let mut retries = 0usize;
+        assert!(resolve_home_migrate(0, 2, &mut visited, &mut retries).is_err());
+        assert!(resolve_home_migrate(2, 2, &mut visited, &mut retries).is_err());
+        assert_eq!(resolve_home_migrate(4, 2, &mut visited, &mut retries).unwrap(), 4);
+        // Cycle back to DC 2 rejected.
+        assert!(resolve_home_migrate(2, 4, &mut visited, &mut retries).is_err());
+        let mut cur = 4;
+        for next in [1, 3, 5] {
+            cur = resolve_home_migrate(next, cur, &mut visited, &mut retries).unwrap();
+        }
+        // Exceeding MAX_HOME_MIGRATE_RETRIES (4) rejected.
+        assert!(resolve_home_migrate(6, cur, &mut visited, &mut retries).is_err());
+
+        // Epoch coalescing prevents N parallel tasks from stampeding copy_auth_to_dc.
+        let mut epochs = ForeignDcAuthEpochs::default();
+        assert_eq!(epochs.current_epoch(2, 5), 0);
+        assert!(!epochs.already_refreshed(2, 5, 0));
+        // Task 1 finishes export/import and bumps epoch 0 -> 1.
+        assert_eq!(epochs.record_completed(2, 5), 1);
+        // Tasks 2..N that all observed epoch 0 before their 401 see already_refreshed == true.
+        assert!(epochs.already_refreshed(2, 5, 0));
+        // A later genuine expiry observed at epoch 1 is NOT skipped.
+        assert!(!epochs.already_refreshed(2, 5, 1));
+        assert_eq!(epochs.record_completed(2, 5), 2);
+        assert!(epochs.already_refreshed(2, 5, 1));
+        // Separate home DC has independent epoch tracking.
+        assert_eq!(epochs.current_epoch(4, 5), 0);
+        assert!(!epochs.already_refreshed(4, 5, 0));
+        epochs.clear();
+        assert_eq!(epochs.current_epoch(2, 5), 0);
+    }
+
+    #[test]
+    fn sent_code_payment_required_and_preauth_password_state() {
+        let pay = tl::types::auth::SentCodePaymentRequired {
+            store_product: "sms_fee".into(),
+            phone_code_hash: "hash".into(),
+            support_email_address: "support@telegram.org".into(),
+            support_email_subject: "SMS".into(),
+            premium_days: 7,
+            currency: "USD".into(),
+            amount: 199,
+        };
+        let err = map_sent_code_payment_required(&pay);
+        assert!(matches!(err, TmError::AuthRequired(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("USD"));
+        assert!(msg.contains("QR"));
+
+        assert_eq!(
+            next_state_on_rpc_ok(&ConnectionState::Connecting, "account.getPassword"),
+            None
+        );
     }
 }

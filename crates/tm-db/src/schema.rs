@@ -85,11 +85,15 @@ CREATE TABLE IF NOT EXISTS blob_replicas (
     tg_access_hash INTEGER NOT NULL DEFAULT 0,
     tg_dc_id       INTEGER NOT NULL DEFAULT 0,
     tg_file_ref    BLOB NOT NULL,
+    channel_id     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, blob_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_blob_replicas_blob
     ON blob_replicas(blob_id);
+
+CREATE INDEX IF NOT EXISTS idx_blob_replicas_channel
+    ON blob_replicas(channel_id);
 
 CREATE TABLE IF NOT EXISTS vault_settings (
     id                         INTEGER PRIMARY KEY CHECK(id = 1),
@@ -294,11 +298,23 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
             [now],
         )
         .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            [now],
+        )
+        .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;
     } else {
         let v2_applied: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 2)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        let v3_applied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 3)",
                 [],
                 |row| row.get(0),
             )
@@ -310,6 +326,14 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
             apply_v2_migration(&tx)?;
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                [unix_now_ms()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        if !v3_applied {
+            apply_v3_migration(&tx)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
                 [unix_now_ms()],
             )
             .map_err(map_sql_err)?;
@@ -366,6 +390,67 @@ fn apply_v2_migration(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_single_primary
              ON accounts(role) WHERE role = 'primary';",
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn apply_v3_migration(conn: &Connection) -> Result<()> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blob_replicas')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if !has_table {
+        return Ok(());
+    }
+
+    let mut has_channel_id = false;
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(blob_replicas)")
+            .map_err(map_sql_err)?;
+        let mut rows = stmt.query([]).map_err(map_sql_err)?;
+        while let Some(row) = rows.next().map_err(map_sql_err)? {
+            let name: String = row.get(1).map_err(map_sql_err)?;
+            if name == "channel_id" {
+                has_channel_id = true;
+                break;
+            }
+        }
+    }
+    if !has_channel_id {
+        conn.execute(
+            "ALTER TABLE blob_replicas ADD COLUMN channel_id INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    let has_accounts: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if has_accounts {
+        conn.execute(
+            "UPDATE blob_replicas
+             SET channel_id = COALESCE(
+                 (SELECT a.channel_id FROM accounts a WHERE a.account_id = blob_replicas.account_id),
+                 0
+             )
+             WHERE channel_id = 0",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_blob_replicas_channel ON blob_replicas(channel_id);",
     )
     .map_err(map_sql_err)?;
     Ok(())

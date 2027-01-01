@@ -8,7 +8,10 @@ pub mod backend;
 pub mod manager;
 pub mod status;
 
-pub use backend::{BoxFuture, LocalSyncBackend, RemoteEntryMeta, SyncEntryState};
+pub use backend::{
+    BoxFuture, LocalSyncBackend, LocalSyncConflictKind, LocalSyncConflictRecord, RemoteEntryMeta,
+    SyncEntryState,
+};
 pub use manager::{LocalSyncConfig, LocalSyncManager};
 pub use status::{LocalSyncStatusSnapshot, PairSyncStatus, ReconcileReport};
 

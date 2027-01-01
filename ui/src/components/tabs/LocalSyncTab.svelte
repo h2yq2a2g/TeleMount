@@ -20,9 +20,13 @@
   let {
     lang,
     deviceName,
+    unresolvedConflictCount = 0,
+    onOpenOverview,
   }: {
     lang: Language;
     deviceName: string;
+    unresolvedConflictCount?: number;
+    onOpenOverview?: () => void;
   } = $props();
 
   const t = $derived(getDictionary(lang));
@@ -69,6 +73,19 @@
     }
   }
 
+  function sanitizeRemoteSegment(raw: string): string {
+    const cleaned = raw
+      .replace(/[\\/:*?"<>|]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .trim();
+    return cleaned || 'Folder';
+  }
+
+  function defaultLabelFromPath(localPath: string): string {
+    const rawSeg = localPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Folder';
+    return sanitizeRemoteSegment(rawSeg);
+  }
+
   async function handlePickLocalFolder() {
     const picked = await pickFolder({
       title: t.localSync.localPathField,
@@ -76,10 +93,11 @@
     });
     if (!picked) return;
     newLocalPath = picked;
-    const baseName = picked.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Folder';
-    if (!newLabel.trim()) newLabel = baseName;
+    const safeName = defaultLabelFromPath(picked);
+    if (!newLabel.trim()) newLabel = safeName;
     if (!newRemotePath.trim()) {
-      newRemotePath = `/Computers/${deviceName || 'Windows-PC'}/${baseName}`;
+      const safeDevice = sanitizeRemoteSegment(deviceName || 'Windows-PC');
+      newRemotePath = `/Computers/${safeDevice}/${safeName}`;
     }
   }
 
@@ -89,10 +107,12 @@
       addError = t.localSync.missingPath;
       return;
     }
-    const baseName = newLocalPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Folder';
-    const label = newLabel.trim() || baseName;
+    const safeBase = defaultLabelFromPath(newLocalPath);
+    const label = newLabel.trim() || safeBase;
+    const safeRemoteSeg = sanitizeRemoteSegment(label);
+    const safeDevice = sanitizeRemoteSegment(deviceName || 'Windows-PC');
     const remoteDisplayPath =
-      newRemotePath.trim() || `/Computers/${deviceName || 'Windows-PC'}/${label}`;
+      newRemotePath.trim() || `/Computers/${safeDevice}/${safeRemoteSeg}`;
     adding = true;
     try {
       await addLocalSyncPair({
@@ -206,6 +226,28 @@
       <span>{t.localSync.addPair}</span>
     </button>
   </div>
+
+  {#if unresolvedConflictCount > 0}
+    <div
+      class="rounded-xl border border-amber-400/50 bg-amber-50/75 dark:bg-amber-950/35 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-xs text-amber-900 dark:text-amber-200"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <Icon name="warning" size={14} class="shrink-0 text-amber-600 dark:text-amber-400" />
+        <span>
+          {fmt(t.localSync.unresolvedConflictsBanner, { count: unresolvedConflictCount })}
+        </span>
+      </div>
+      {#if onOpenOverview}
+        <button
+          type="button"
+          class="tm-btn tm-btn-secondary !py-1 !px-2.5 text-xs shrink-0"
+          onclick={onOpenOverview}
+        >
+          {t.localSync.viewConflicts}
+        </button>
+      {/if}
+    </div>
+  {/if}
 
   <!-- Pair Cards -->
   {#if loading}

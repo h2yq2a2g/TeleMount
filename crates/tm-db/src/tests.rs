@@ -1407,3 +1407,396 @@ fn v1_to_v2_migration_adds_remote_columns_and_backfills() {
     db.upsert_account(&make_account(AccountRole::Primary, "P1", -1)).unwrap();
     assert!(db.upsert_account(&make_account(AccountRole::Primary, "P2", -2)).is_err());
 }
+
+#[test]
+fn v2_to_v3_migration_adds_blob_replicas_channel_id_and_backfills() {
+    let tmp = TempDb::new("v2-v3-migrate");
+    std::fs::create_dir_all(&tmp.dir).unwrap();
+    let backup_id = AccountId::new();
+    let blob_id = BlobId::new();
+    {
+        let conn = rusqlite::Connection::open(&tmp.path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, 100);
+             INSERT INTO schema_migrations VALUES (2, 100);
+             CREATE TABLE nodes (
+                 node_id TEXT PRIMARY KEY, parent_id TEXT, name TEXT NOT NULL,
+                 is_dir INTEGER NOT NULL, current_version_id TEXT,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                 deleted_at INTEGER, orig_parent_id TEXT, lamport_clock INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE vault_settings (
+                 id INTEGER PRIMARY KEY CHECK(id = 1), small_file_threshold_bytes INTEGER NOT NULL,
+                 pack_target_bytes INTEGER NOT NULL, pack_idle_secs INTEGER NOT NULL,
+                 large_part_size_bytes INTEGER NOT NULL, compact_dead_ratio REAL NOT NULL,
+                 max_versions INTEGER NOT NULL, version_retention_days INTEGER NOT NULL,
+                 trash_retention_days INTEGER NOT NULL, snapshot_keep_count INTEGER NOT NULL,
+                 read_ahead_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE blobs (
+                 blob_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+                 tg_msg_id INTEGER NOT NULL DEFAULT 0, tg_file_id INTEGER NOT NULL DEFAULT 0,
+                 tg_access_hash INTEGER NOT NULL DEFAULT 0, tg_dc_id INTEGER NOT NULL DEFAULT 0,
+                 tg_file_ref BLOB NOT NULL, cipher_size INTEGER NOT NULL, created_at INTEGER NOT NULL
+             );
+             CREATE TABLE blob_replicas (
+                 account_id TEXT NOT NULL, blob_id TEXT NOT NULL REFERENCES blobs(blob_id),
+                 replica_msg_id INTEGER NOT NULL, tg_file_id INTEGER NOT NULL DEFAULT 0,
+                 tg_access_hash INTEGER NOT NULL DEFAULT 0, tg_dc_id INTEGER NOT NULL DEFAULT 0,
+                 tg_file_ref BLOB NOT NULL, PRIMARY KEY (account_id, blob_id)
+             );
+             CREATE TABLE accounts (
+                 account_id TEXT PRIMARY KEY, role TEXT NOT NULL, label TEXT NOT NULL,
+                 phone_hint TEXT, api_id INTEGER NOT NULL, dpapi_api_hash BLOB NOT NULL,
+                 dpapi_session BLOB NOT NULL, channel_id INTEGER NOT NULL,
+                 channel_access_hash INTEGER NOT NULL, channel_title TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES (?1, 'backup', 'B1', NULL, 1, X'01', X'02', -5555, 77, 'Backup', 1, 100)",
+            [backup_id.to_hyphenated()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blobs VALUES (?1, 'pack', 10, 100, 200, 5, X'AA', 512, 100)",
+            [blob_id.to_hyphenated()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_replicas VALUES (?1, ?2, 99, 990, 9900, 5, X'BB')",
+            rusqlite::params![backup_id.to_hyphenated(), blob_id.to_hyphenated()],
+        )
+        .unwrap();
+    }
+
+    let db = tmp.open();
+    let reps = db.list_blob_replicas_with_channel(blob_id).unwrap();
+    assert_eq!(reps.len(), 1);
+    assert_eq!(reps[0].channel_id, -5555);
+    assert_eq!(reps[0].replica.replica_msg_id, 99);
+}
+
+#[test]
+fn snapshot_v2_remaps_replicas_promotes_backup_restore_and_exports_replica_only_blobs() {
+    let salt = [0x61u8; 16];
+    let keys = MasterKeys::from_master_key([0x62; 32]);
+    let dev = DeviceId::new();
+
+    let pc1 = Database::open_in_memory().unwrap();
+    let primary1 = make_account(AccountRole::Primary, "Primary-PC1", -1001);
+    let backup1 = make_account(AccountRole::Backup, "Backup-PC1", -2002);
+    pc1.upsert_account(&primary1).unwrap();
+    pc1.upsert_account(&backup1).unwrap();
+
+    let blob_mirrored = make_blob(BlobKind::Part, 10, 1024, 100);
+    let blob_unmirrored = make_blob(BlobKind::Part, 20, 2048, 101);
+    let (f1, _v1) = pc1
+        .upsert_file_version(
+            None,
+            ROOT_NODE_ID,
+            "mirrored.bin",
+            [0x11; 32],
+            900,
+            100,
+            dev,
+            100,
+            50,
+            std::slice::from_ref(&blob_mirrored),
+            &[VersionExtent {
+                version_id: VersionId::nil(),
+                seq: 0,
+                blob_id: blob_mirrored.blob_id,
+                blob_offset: 0,
+                cipher_len: 1024,
+                plain_len: 900,
+            }],
+        )
+        .unwrap();
+    let (f2, _v2) = pc1
+        .upsert_file_version(
+            None,
+            ROOT_NODE_ID,
+            "unmirrored.bin",
+            [0x22; 32],
+            1900,
+            101,
+            dev,
+            101,
+            80,
+            std::slice::from_ref(&blob_unmirrored),
+            &[VersionExtent {
+                version_id: VersionId::nil(),
+                seq: 0,
+                blob_id: blob_unmirrored.blob_id,
+                blob_offset: 0,
+                cipher_len: 2048,
+                plain_len: 1900,
+            }],
+        )
+        .unwrap();
+    pc1.upsert_blob_replica_with_channel(
+        &BlobReplica {
+            account_id: backup1.account_id,
+            blob_id: blob_mirrored.blob_id,
+            replica_msg_id: 777,
+            tg_file_id: 7770,
+            tg_access_hash: 77700,
+            tg_dc_id: 4,
+            tg_file_ref: vec![7, 7, 7],
+        },
+        backup1.channel_id,
+    )
+    .unwrap();
+
+    let snap_bytes = pc1.export_catalog_snapshot(15, &keys, &salt).unwrap();
+
+    // Case A: Fresh PC-2 with same primary channel -1001 and a brand-new random Backup AccountId
+    // for channel -2002 (linked BEFORE restore) -> replica account_id remaps cleanly!
+    let pc2 = Database::open_in_memory().unwrap();
+    let primary2 = make_account(AccountRole::Primary, "Primary-PC2", -1001);
+    let backup2 = make_account(AccountRole::Backup, "Backup-PC2", -2002);
+    assert_ne!(backup2.account_id, backup1.account_id);
+    pc2.upsert_account(&primary2).unwrap();
+    pc2.upsert_account(&backup2).unwrap();
+
+    pc2.import_catalog_snapshot_with_keys_for_channel(&snap_bytes, &keys, Some(-1001))
+        .unwrap();
+    let remapped = pc2
+        .get_blob_replica(backup2.account_id, blob_mirrored.blob_id)
+        .unwrap()
+        .expect("replica must be remapped to PC-2's backup account_id");
+    assert_eq!(remapped.replica_msg_id, 777);
+    assert!(pc2.get_blob_replica(backup1.account_id, blob_mirrored.blob_id).unwrap().is_none());
+    // Lamport clock also advanced to >= 80 from imported nodes (P1 #8).
+    assert_eq!(pc2.next_lamport_clock().unwrap(), 81);
+
+    // Also verify linking Backup AFTER restore automatically remaps via `upsert_account`.
+    let pc2b = Database::open_in_memory().unwrap();
+    pc2b.import_catalog_snapshot_with_keys_for_channel(&snap_bytes, &keys, Some(-1001))
+        .unwrap();
+    let late_backup = make_account(AccountRole::Backup, "Late-Backup", -2002);
+    pc2b.upsert_account(&late_backup).unwrap();
+    assert_eq!(
+        pc2b.get_blob_replica(late_backup.account_id, blob_mirrored.blob_id)
+            .unwrap()
+            .unwrap()
+            .replica_msg_id,
+        777
+    );
+
+    // Case B: Disaster recovery on PC-3 restoring from Backup channel -2002 as the new Primary!
+    let pc3 = Database::open_in_memory().unwrap();
+    let promoted_primary = make_account(AccountRole::Primary, "Recovered-Primary", -2002);
+    pc3.upsert_account(&promoted_primary).unwrap();
+    pc3.import_catalog_snapshot_with_keys_for_channel(&snap_bytes, &keys, Some(-2002))
+        .unwrap();
+    let b1_after = pc3.get_blob(blob_mirrored.blob_id).unwrap().unwrap();
+    assert_eq!(b1_after.tg_msg_id, 777);
+    assert_eq!(b1_after.tg_file_id, 7770);
+    assert_eq!(b1_after.tg_dc_id, 4);
+    let b2_after = pc3.get_blob(blob_unmirrored.blob_id).unwrap().unwrap();
+    assert_eq!(b2_after.tg_msg_id, 0);
+    let b2_reps = pc3.list_blob_replicas_with_channel(blob_unmirrored.blob_id).unwrap();
+    assert_eq!(b2_reps.len(), 1);
+    assert_eq!(b2_reps[0].channel_id, -1001);
+    assert_eq!(b2_reps[0].replica.replica_msg_id, 20);
+    assert!(pc3.get_node(f1.node_id).unwrap().is_some());
+    assert!(pc3.get_node(f2.node_id).unwrap().is_some());
+
+    // Case C: Partial backup promotion clears `tg_msg_id = 0` on `blob_unmirrored`, yet
+    // snapshot export MUST still include replica-backed blobs (P1 #13)!
+    pc1.promote_backup_to_primary_checked(backup1.account_id, true)
+        .unwrap();
+    assert_eq!(pc1.get_blob(blob_unmirrored.blob_id).unwrap().unwrap().tg_msg_id, 0);
+    let partial_snap = pc1.export_catalog_snapshot(25, &keys, &salt).unwrap();
+    let pc4 = Database::open_in_memory().unwrap();
+    pc4.import_catalog_snapshot_with_keys(&partial_snap, &keys)
+        .unwrap();
+    assert!(pc4.get_node(f2.node_id).unwrap().is_some());
+    let exported_b2 = pc4.get_blob(blob_unmirrored.blob_id).unwrap().unwrap();
+    assert_eq!(exported_b2.tg_msg_id, 0);
+    assert_eq!(
+        pc4.list_blob_replicas_with_channel(blob_unmirrored.blob_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Case D: Legacy v1.0.0 snapshot payload still decodes cleanly!
+    #[derive(serde::Serialize)]
+    struct LegacyV1 {
+        schema_version: u16,
+        watermark_msg_id: i64,
+        exported_at: i64,
+        nodes: Vec<tm_core::Node>,
+        node_versions: Vec<tm_core::NodeVersion>,
+        blobs: Vec<Blob>,
+        version_extents: Vec<VersionExtent>,
+        blob_replicas: Vec<BlobReplica>,
+        vault_settings: VaultSettings,
+    }
+    let v1_payload = LegacyV1 {
+        schema_version: 1,
+        watermark_msg_id: 9,
+        exported_at: 1000,
+        nodes: vec![pc1.get_root().unwrap()],
+        node_versions: Vec::new(),
+        blobs: vec![make_blob(BlobKind::Pack, 44, 128, 100)],
+        version_extents: Vec::new(),
+        blob_replicas: Vec::new(),
+        vault_settings: VaultSettings::default(),
+    };
+    let v1_raw = postcard::to_allocvec(&v1_payload).unwrap();
+    let v1_sealed =
+        tm_crypto::seal_metadata(tm_crypto::MetadataKind::Snapshot, &keys, &salt, &v1_raw)
+            .unwrap();
+    let pc5 = Database::open_in_memory().unwrap();
+    let v1_rep = pc5.import_catalog_snapshot_with_keys(&v1_sealed, &keys).unwrap();
+    assert_eq!(v1_rep.watermark_msg_id, 9);
+    assert_eq!(v1_rep.blobs_imported, 1);
+}
+
+#[test]
+fn lamport_observe_missing_parent_not_found_and_active_cte_stats_lru() {
+    let tmp = TempDb::new("cte-lamport-search");
+    let db = tmp.open();
+    let dev = DeviceId::new();
+
+    // P1 #8: observe_lamport_clock monotonically raises clock and never regresses.
+    assert_eq!(db.observe_lamport_clock(250).unwrap(), 250);
+    assert_eq!(db.observe_lamport_clock(100).unwrap(), 250);
+    assert_eq!(db.next_lamport_clock().unwrap(), 251);
+
+    // P1 #10: apply_remote_file_version returns TmError::NotFound (not Database FK error) on missing parent.
+    let missing_parent = NodeId::new();
+    let remote_file = tm_core::Node {
+        node_id: NodeId::new(),
+        parent_id: Some(missing_parent),
+        name: "orphan.txt".into(),
+        is_dir: false,
+        current_version_id: None,
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: None,
+        orig_parent_id: None,
+        lamport_clock: 1,
+    };
+    let remote_ver = tm_core::NodeVersion {
+        version_id: VersionId::new(),
+        node_id: remote_file.node_id,
+        content_hash: [0x33; 32],
+        plain_size: 10,
+        mtime: 100,
+        device_id: dev,
+        created_at: 100,
+    };
+    assert_eq!(
+        db.apply_remote_file_version(&remote_file, &remote_ver, &[], &[], true)
+            .unwrap_err()
+            .error_code(),
+        "not_found"
+    );
+
+    // P2 #19: Soft-deleting a directory excludes descendants from vault_stats & LRU candidates.
+    let folder = db.mkdir(ROOT_NODE_ID, "TrashedFolder", 10, 1).unwrap();
+    let sub = db.mkdir(folder.node_id, "Sub", 11, 2).unwrap();
+    let (nested_cached, _) = db
+        .upsert_file_version(None, sub.node_id, "cached.bin", [0x41; 32], 500, 12, dev, 12, 3, &[], &[])
+        .unwrap();
+    let (nested_pinned, _) = db
+        .upsert_file_version(None, folder.node_id, "pinned.bin", [0x42; 32], 700, 13, dev, 13, 4, &[], &[])
+        .unwrap();
+    let (active_file, _) = db
+        .upsert_file_version(None, ROOT_NODE_ID, "active.bin", [0x43; 32], 300, 14, dev, 14, 5, &[], &[])
+        .unwrap();
+    db.record_node_hydration(nested_cached.node_id, 500, 1).unwrap();
+    db.set_node_pinned(nested_pinned.node_id, true).unwrap();
+    db.record_node_hydration(nested_pinned.node_id, 700, 2).unwrap();
+    db.record_node_hydration(active_file.node_id, 300, 3).unwrap();
+
+    db.soft_delete_node(folder.node_id, 20, 6).unwrap();
+
+    let stats = db.vault_stats().unwrap();
+    assert_eq!(stats.total_files, 1);
+    assert_eq!(stats.total_dirs, 0);
+    assert_eq!(stats.logical_bytes, 300);
+    assert_eq!(stats.cached_files, 1);
+    assert_eq!(stats.pinned_files, 0);
+    assert_eq!(stats.hydrated_unpinned_bytes, 300);
+    assert_eq!(stats.pinned_bytes, 0);
+
+    // LRU candidates exclude trashed-dir descendants and support limit == 0 (unbounded).
+    let lru_all = db.list_lru_eviction_candidates(0).unwrap();
+    assert_eq!(lru_all.len(), 1);
+    assert_eq!(lru_all[0].node_id, active_file.node_id);
+
+    // #124 P1 #2: search_file_nodes filters is_dir = 0 in SQL before LIMIT.
+    for i in 0..70 {
+        db.mkdir(ROOT_NODE_ID, &format!("Folder-{i:03}"), 1000 + i, 10 + i)
+            .unwrap();
+    }
+    let files_only = db.search_file_nodes("", false, 10).unwrap();
+    assert_eq!(files_only.len(), 1);
+    assert_eq!(files_only[0].node_id, active_file.node_id);
+
+    // P2 #20: delete_account purges blob_replicas and pending_tg_deletes for that account.
+    let backup = make_account(AccountRole::Backup, "Removable", -9009);
+    db.upsert_account(&backup).unwrap();
+    let b = make_blob(BlobKind::Part, 55, 100, 50);
+    db.upsert_blob(&b).unwrap();
+    db.upsert_blob_replica_with_channel(
+        &BlobReplica {
+            account_id: backup.account_id,
+            blob_id: b.blob_id,
+            replica_msg_id: 550,
+            tg_file_id: 5500,
+            tg_access_hash: 55000,
+            tg_dc_id: 5,
+            tg_file_ref: vec![1],
+        },
+        backup.channel_id,
+    )
+    .unwrap();
+    db.enqueue_tg_delete(backup.account_id, backup.channel_id, 550, 100)
+        .unwrap();
+    db.delete_account(backup.account_id).unwrap();
+    assert!(db.list_blob_replicas(b.blob_id).unwrap().is_empty());
+    assert!(db.list_pending_tg_deletes(10).unwrap().is_empty());
+
+    // P1 #14: rewrite_pending_pack_paths + list_unbacked_staged_blobs + delete_blob_if_unreferenced_local + wal_checkpoint_truncate.
+    let staged_ok = make_blob(BlobKind::Pack, 0, 128, 60);
+    let staged_lost = make_blob(BlobKind::Pack, 0, 256, 61);
+    db.upsert_blob(&staged_ok).unwrap();
+    db.upsert_blob(&staged_lost).unwrap();
+    db.upsert_pending_pack(&PendingPack {
+        blob_id: staged_ok.blob_id,
+        local_path: PathBuf::from(r"D:\OldData\packs\pack-abc.bin"),
+        bytes_written: 128,
+        entry_count: 1,
+        sealed: false,
+        created_at: 60,
+        last_append_at: 60,
+    })
+    .unwrap();
+    let rewritten = db
+        .rewrite_pending_pack_paths(std::path::Path::new(r"E:\NewData\packs"))
+        .unwrap();
+    assert_eq!(rewritten, 1);
+    assert_eq!(
+        db.get_pending_pack(staged_ok.blob_id)
+            .unwrap()
+            .unwrap()
+            .local_path,
+        PathBuf::from(r"E:\NewData\packs\pack-abc.bin")
+    );
+
+    let unbacked = db.list_unbacked_staged_blobs().unwrap();
+    assert_eq!(unbacked.len(), 1);
+    assert_eq!(unbacked[0].blob_id, staged_lost.blob_id);
+    assert!(db.delete_blob_if_unreferenced_local(staged_lost.blob_id).unwrap());
+    assert!(db.list_unbacked_staged_blobs().unwrap().is_empty());
+    db.wal_checkpoint_truncate().unwrap();
+}

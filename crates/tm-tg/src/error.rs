@@ -36,6 +36,21 @@ pub fn is_file_ref_expired(err: &InvocationError) -> bool {
     }
 }
 
+/// Returns `true` when Telegram rejects document download coordinates (`FILE_REFERENCE_*`,
+/// `FILEREF_UPGRADE_NEEDED`, `FILE_ID_INVALID`, or `LOCATION_INVALID`) that can be repaired
+/// by re-fetching message metadata via `channels.getMessages`.
+pub fn is_file_location_refreshable(err: &InvocationError) -> bool {
+    if is_file_ref_expired(err) {
+        return true;
+    }
+    match err {
+        InvocationError::Rpc(rpc) => {
+            rpc.is("FILE_ID_INVALID") || rpc.is("LOCATION_INVALID")
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` when a `TmError` signals an expired Telegram file reference.
 pub fn is_tm_file_ref_expired(err: &TmError) -> bool {
     match err {
@@ -44,6 +59,17 @@ pub fn is_tm_file_ref_expired(err: &TmError) -> bool {
                 || msg.contains("FILE_REFERENCE_INVALID")
                 || msg.contains("FILE_REFERENCE_")
                 || msg.contains("FILEREF_UPGRADE_NEEDED")
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when a `TmError` signals an invalid channel ID or corrupted `access_hash`
+/// (`CHANNEL_INVALID` / `PEER_ID_INVALID`).
+pub fn is_channel_invalid_error(err: &TmError) -> bool {
+    match err {
+        TmError::Telegram(msg) => {
+            msg.contains("CHANNEL_INVALID") || msg.contains("PEER_ID_INVALID")
         }
         _ => false,
     }
@@ -93,8 +119,17 @@ pub fn is_transient_rpc_error(err: &InvocationError) -> bool {
                 || rpc.is("MSG_WAIT_FAILED")
                 || rpc.is("RPC_CALL_FAIL")
         }
+        InvocationError::Transport(transport_err) => {
+            is_transient_transport_error_debug(&format!("{transport_err:?}"))
+        }
         _ => false,
     }
+}
+
+fn is_transient_transport_error_debug(debug_repr: &str) -> bool {
+    // `grammers_mtproto::transport::Error` is not re-exported by `grammers_mtsender 0.12.0`;
+    // `BadStatus { status: 429 }` signals transient transport-level connection rate limiting.
+    debug_repr == "BadStatus { status: 429 }"
 }
 
 /// Returns `true` if Telegram indicates the account is not authorized (`401`).
@@ -160,7 +195,19 @@ mod tests {
 
         let expired = rpc_err(400, "FILE_REFERENCE_EXPIRED", None);
         assert!(is_file_ref_expired(&expired));
+        assert!(is_file_location_refreshable(&expired));
         assert!(is_tm_file_ref_expired(&map_invocation_error(expired)));
+
+        let file_id_inv = rpc_err(400, "FILE_ID_INVALID", None);
+        assert!(!is_file_ref_expired(&file_id_inv));
+        assert!(is_file_location_refreshable(&file_id_inv));
+
+        let loc_inv = rpc_err(400, "LOCATION_INVALID", None);
+        assert!(!is_file_ref_expired(&loc_inv));
+        assert!(is_file_location_refreshable(&loc_inv));
+
+        let other_400 = rpc_err(400, "OFFSET_INVALID", None);
+        assert!(!is_file_location_refreshable(&other_400));
 
         let mig = rpc_err(303, "FILE_MIGRATE", Some(5));
         assert_eq!(migrate_dc_id(&mig), Some(5));
@@ -193,5 +240,20 @@ mod tests {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad")
         )));
         assert!(!is_transient_rpc_error(&rpc_err(400, "FILE_PARTS_INVALID", None)));
+        assert!(is_transient_transport_error_debug("BadStatus { status: 429 }"));
+        assert!(!is_transient_transport_error_debug("BadStatus { status: 404 }"));
+        assert!(!is_transient_transport_error_debug("BadLen { got: 429 }"));
+        assert!(!is_transient_transport_error_debug("MissingBytes"));
+
+        let ch_inv = map_invocation_error(rpc_err(400, "CHANNEL_INVALID", None));
+        assert!(is_channel_invalid_error(&ch_inv));
+        let peer_inv = map_invocation_error(rpc_err(400, "PEER_ID_INVALID", None));
+        assert!(is_channel_invalid_error(&peer_inv));
+        assert!(!is_channel_invalid_error(&TmError::Telegram(
+            "rpc error 400: FLOOD_WAIT".into()
+        )));
+        assert!(!is_channel_invalid_error(&TmError::NotFound(
+            "CHANNEL_INVALID".into()
+        )));
     }
 }

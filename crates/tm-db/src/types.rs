@@ -10,8 +10,16 @@ use tm_crypto::MasterKeys;
 /// Well-known deterministic root node ID shared by every device and `.tm2db` snapshot.
 pub const ROOT_NODE_ID: NodeId = NodeId::nil();
 
-/// Current version of the `CatalogSnapshot` postcard schema.
-pub const SNAPSHOT_PAYLOAD_VERSION: u16 = 1;
+/// Current version of the `CatalogSnapshot` postcard schema (v2 adds `primary_channel_id`
+/// and per-replica `channel_id` for cross-PC restore and Backup disaster recovery).
+pub const SNAPSHOT_PAYLOAD_VERSION: u16 = 2;
+
+/// Mirror replica pointer paired with the stable Telegram `channel_id` that hosts the replica.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobReplicaWithChannel {
+    pub replica: tm_core::BlobReplica,
+    pub channel_id: i64,
+}
 
 /// Live deduplication match returned by `Database::find_dedup_by_hash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,11 +134,12 @@ pub struct CatalogSnapshot {
     pub schema_version: u16,
     pub watermark_msg_id: i64,
     pub exported_at: i64,
+    pub primary_channel_id: i64,
     pub nodes: Vec<Node>,
     pub node_versions: Vec<NodeVersion>,
     pub blobs: Vec<Blob>,
     pub version_extents: Vec<VersionExtent>,
-    pub blob_replicas: Vec<tm_core::BlobReplica>,
+    pub blob_replicas: Vec<BlobReplicaWithChannel>,
     pub vault_settings: VaultSettings,
 }
 

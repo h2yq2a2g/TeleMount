@@ -1,59 +1,75 @@
 //! Debounced Sync Root filesystem watcher (`notify` + `notify-debouncer-mini`, 500 ms default).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use notify::RecursiveMode;
-use notify_debouncer_mini::{Config as DebounceConfig, DebouncedEventBatch, Debouncer, new_debouncer_opt};
-use tm_core::{DEFAULT_CFAPI_DEBOUNCE_MS, IgnoreMatcher, Result, TmError};
+use notify_debouncer_mini::{
+    Config as DebounceConfig, DebouncedEvent, DebouncedEventBatch, DebouncedEventKind, Debouncer,
+    new_debouncer_opt,
+};
+use tm_core::{DEFAULT_CFAPI_DEBOUNCE_MS, IgnoreMatcher, NodeId, Result, TmError};
 use tokio::runtime::Handle;
 
 use crate::echo::EchoSuppressor;
 use crate::identity::unix_ms_from_system_time;
 use crate::port::CfBackendPort;
+use crate::readahead::ReadAheadCache;
+
+/// Strips Windows extended-length prefixes (`//?/UNC/`, `//?/`) from a slash-normalized path.
+fn strip_verbatim_slash_prefix(raw_slash: &str) -> String {
+    if raw_slash
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"//?/unc/"))
+    {
+        format!("//{}", &raw_slash[8..])
+    } else if let Some(rest) = raw_slash.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw_slash.to_string()
+    }
+}
 
 /// Extracts a slash-normalized relative path inside `sync_root`, returning `None` if outside or equal to root.
+///
+/// Uses full Unicode segment-wise `.to_lowercase()` so non-ASCII Sync Root paths (e.g. Vietnamese)
+/// match case-insensitively without invalid byte-offset slicing.
 pub fn normalize_sync_root_rel_path(sync_root: &Path, abs_path: &Path) -> Option<String> {
-    let root_norm = sync_root
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_start_matches("//?/")
-        .trim_end_matches('/')
-        .to_string();
-    let abs_norm = abs_path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_start_matches("//?/")
-        .trim_end_matches('/')
-        .to_string();
+    let root_raw = strip_verbatim_slash_prefix(&sync_root.to_string_lossy().replace('\\', "/"));
+    let abs_raw = strip_verbatim_slash_prefix(&abs_path.to_string_lossy().replace('\\', "/"));
 
-    if abs_norm.len() <= root_norm.len() {
+    let root_segs: Vec<&str> = root_raw.split('/').filter(|s| !s.is_empty()).collect();
+    let abs_segs: Vec<&str> = abs_raw.split('/').filter(|s| !s.is_empty()).collect();
+    if root_segs.is_empty() || abs_segs.len() <= root_segs.len() {
         return None;
     }
-    let prefix_ok = abs_norm
-        .as_bytes()
-        .get(..root_norm.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(root_norm.as_bytes()));
-    if !prefix_ok {
-        return None;
+    for (rs, asg) in root_segs.iter().zip(abs_segs.iter()) {
+        if asg.to_lowercase() != rs.to_lowercase() {
+            return None;
+        }
     }
-    let rest = &abs_norm[root_norm.len()..];
-    let stripped = rest.strip_prefix('/')?;
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped.to_string())
-    }
+    let rel = abs_segs[root_segs.len()..].join("/");
+    if rel.is_empty() { None } else { Some(rel) }
+}
+
+/// Filters debounced filesystem events to exclude mid-write `AnyContinuous` notifications so
+/// large in-progress file copies are not repeatedly uploaded before writes finish.
+pub(crate) fn filter_completed_debounced_paths(events: Vec<DebouncedEvent>) -> Vec<PathBuf> {
+    events
+        .into_iter()
+        .filter(|e| e.kind != DebouncedEventKind::AnyContinuous)
+        .map(|e| e.path)
+        .collect()
 }
 
 /// Checks whether `path` is already an `InSync` Cloud Filter placeholder (so hydration touches
 /// never bounce back as dirty uploads).
 #[cfg(windows)]
 pub fn is_in_sync_placeholder(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::CloudFilters::{
         CF_PLACEHOLDER_STATE_IN_SYNC, CfGetPlaceholderStateFromAttributeTag,
@@ -66,11 +82,7 @@ pub fn is_in_sync_placeholder(path: &Path) -> bool {
     };
     use windows::core::PCWSTR;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::sync_root::to_wide_win32_path(path);
     let Ok(handle) = (unsafe {
         CreateFileW(
             PCWSTR::from_raw(wide.as_ptr()),
@@ -112,6 +124,10 @@ pub fn is_in_sync_placeholder(_path: &Path) -> bool {
 
 /// Processes a batch of debounced paths, filtering ignore globs, echo-suppressed paths, and
 /// already-synced placeholders before forwarding changes to `backend`.
+///
+/// Also inspects `FILE_ATTRIBUTE_PINNED` / `FILE_ATTRIBUTE_UNPINNED` even on `InSync` placeholders
+/// (for both files and directories), and recursively scans newly added/unconverted directories
+/// (dirs shallowest-first, then files) so same-volume folder drags upload all nested content.
 pub async fn process_debounced_paths(
     sync_root: &Path,
     paths: &[PathBuf],
@@ -119,28 +135,135 @@ pub async fn process_debounced_paths(
     echo: &EchoSuppressor,
     backend: &dyn CfBackendPort,
 ) {
+    let ephemeral_pins = Arc::new(Mutex::new(HashMap::new()));
+    process_debounced_paths_with_context(
+        sync_root,
+        paths,
+        ignore,
+        echo,
+        backend,
+        &ephemeral_pins,
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn process_debounced_paths_with_context(
+    sync_root: &Path,
+    paths: &[PathBuf],
+    ignore: &IgnoreMatcher,
+    echo: &EchoSuppressor,
+    backend: &dyn CfBackendPort,
+    pin_states: &Arc<Mutex<HashMap<NodeId, bool>>>,
+    read_cache: Option<&Arc<ReadAheadCache>>,
+) {
     let mut seen = HashSet::new();
-    for abs in paths {
-        let Some(rel) = normalize_sync_root_rel_path(sync_root, abs) else {
-            continue;
-        };
-        let key = rel.to_ascii_lowercase();
+    // Process shallowest paths first so parent directories are created before direct children.
+    let mut normalized: Vec<(String, PathBuf)> = paths
+        .iter()
+        .filter_map(|abs| {
+            normalize_sync_root_rel_path(sync_root, abs).map(|rel| (rel, abs.clone()))
+        })
+        .collect();
+    normalized.sort_by_key(|(rel, _)| (rel.matches('/').count(), rel.to_lowercase()));
+
+    for (rel, abs) in normalized {
+        let key = rel.to_lowercase();
         if !seen.insert(key) {
             continue;
         }
         if ignore.is_ignored_str(&rel) || echo.is_suppressed(&rel) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(abs) else {
+        let abs_fs = crate::sync_root::to_extended_win32_path(&abs);
+        let Ok(meta) = std::fs::symlink_metadata(&abs_fs) else {
             // Deletions of Cloud Filter placeholders are delivered authoritatively via NOTIFY_DELETE.
             continue;
         };
-        if is_in_sync_placeholder(abs) {
+
+        // Always inspect PINNED/UNPINNED attribute transitions (even for InSync files and folders).
+        #[cfg(windows)]
+        {
+            crate::sync_root::handle_pin_attributes_for_path(
+                sync_root,
+                &rel,
+                &abs,
+                echo,
+                read_cache,
+                pin_states,
+                backend,
+            )
+            .await;
+        }
+        #[cfg(not(windows))]
+        let _ = (pin_states, read_cache);
+
+        if is_in_sync_placeholder(&abs) {
             continue;
         }
         if meta.is_dir() {
             if let Err(err) = backend.on_local_mkdir(&rel).await {
                 tracing::warn!(rel_path = %rel, error = %err, "on_local_mkdir failed");
+            }
+            // Same-volume folder drag/move emits only the top directory path via ReadDirectoryChangesW.
+            // Recursively scan the newly added directory's subtree (dirs shallowest-first, then files).
+            let nested = collect_subtree_entries(abs.clone(), MAX_RESCAN_ENTRIES).await;
+            let mut nested_dirs = Vec::new();
+            let mut nested_files = Vec::new();
+            for (child_abs, child_is_dir) in nested {
+                let Some(child_rel) = normalize_sync_root_rel_path(sync_root, &child_abs) else {
+                    continue;
+                };
+                if child_is_dir {
+                    nested_dirs.push((child_rel, child_abs));
+                } else {
+                    nested_files.push((child_rel, child_abs));
+                }
+            }
+            nested_dirs.sort_by_key(|(r, _)| (r.matches('/').count(), r.to_lowercase()));
+            nested_files.sort_by_key(|(r, _)| r.to_lowercase());
+
+            for (child_rel, child_abs) in nested_dirs {
+                let child_key = child_rel.to_lowercase();
+                if !seen.insert(child_key) {
+                    continue;
+                }
+                if ignore.is_ignored_str(&child_rel)
+                    || echo.is_suppressed(&child_rel)
+                    || is_in_sync_placeholder(&child_abs)
+                {
+                    continue;
+                }
+                if let Err(err) = backend.on_local_mkdir(&child_rel).await {
+                    tracing::warn!(rel_path = %child_rel, error = %err, "nested on_local_mkdir failed");
+                }
+            }
+            for (child_rel, child_abs) in nested_files {
+                let child_key = child_rel.to_lowercase();
+                if !seen.insert(child_key) {
+                    continue;
+                }
+                if ignore.is_ignored_str(&child_rel)
+                    || echo.is_suppressed(&child_rel)
+                    || is_in_sync_placeholder(&child_abs)
+                {
+                    continue;
+                }
+                let child_fs = crate::sync_root::to_extended_win32_path(&child_abs);
+                if let Ok(cmeta) = std::fs::symlink_metadata(&child_fs)
+                    && cmeta.is_file()
+                {
+                    let mtime_ms = cmeta
+                        .modified()
+                        .map(unix_ms_from_system_time)
+                        .unwrap_or(0);
+                    if let Err(err) = backend
+                        .on_local_dirty(&child_rel, cmeta.len(), mtime_ms)
+                        .await
+                    {
+                        tracing::warn!(rel_path = %child_rel, error = %err, "nested on_local_dirty failed");
+                    }
+                }
             }
         } else if meta.is_file() {
             let mtime_ms = meta
@@ -152,6 +275,54 @@ pub async fn process_debounced_paths(
             }
         }
     }
+}
+
+/// Bounded recursive directory walk returning `(path, is_dir)` pairs under `root_dir`.
+pub(crate) async fn collect_subtree_entries(
+    root_dir: PathBuf,
+    max_entries: usize,
+) -> Vec<(PathBuf, bool)> {
+    tokio::task::spawn_blocking(move || collect_subtree_entries_sync(&root_dir, max_entries))
+        .await
+        .unwrap_or_default()
+}
+
+pub(crate) fn collect_subtree_entries_sync(
+    root_dir: &Path,
+    max_entries: usize,
+) -> Vec<(PathBuf, bool)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= max_entries {
+            break;
+        }
+        let dir_fs = crate::sync_root::to_extended_win32_path(&dir);
+        let Ok(rd) = std::fs::read_dir(&dir_fs) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if out.len() >= max_entries {
+                break;
+            }
+            let name = entry.file_name();
+            let path = dir.join(name);
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if is_dir {
+                stack.push(path.clone());
+            }
+            if is_dir || ft.is_file() {
+                out.push((path, is_dir));
+            }
+        }
+    }
+    out
 }
 
 /// Maximum number of filesystem entries examined during a single bounded rescan after watcher overflow.
@@ -239,6 +410,33 @@ impl SyncRootWatcher {
         rt: Handle,
         on_rescan: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) -> Result<Self> {
+        Self::start_with_pin_context(
+            sync_root,
+            debounce_ms,
+            ignore,
+            echo,
+            backend,
+            rt,
+            on_rescan,
+            Arc::new(Mutex::new(HashMap::new())),
+            None,
+        )
+    }
+
+    /// Starts watching `sync_root` with shared `pin_states` and optional `ReadAheadCache`
+    /// so Explorer pin/unpin attribute updates share state with CfApi callbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_pin_context(
+        sync_root: PathBuf,
+        debounce_ms: Option<u64>,
+        ignore: Arc<IgnoreMatcher>,
+        echo: Arc<EchoSuppressor>,
+        backend: Arc<dyn CfBackendPort>,
+        rt: Handle,
+        on_rescan: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+        pin_states: Arc<Mutex<HashMap<NodeId, bool>>>,
+        read_cache: Option<Arc<ReadAheadCache>>,
+    ) -> Result<Self> {
         let timeout = Duration::from_millis(debounce_ms.unwrap_or(DEFAULT_CFAPI_DEBOUNCE_MS));
         let root_for_cb = sync_root.clone();
         let rescan_in_flight = Arc::new(AtomicBool::new(false));
@@ -249,13 +447,27 @@ impl SyncRootWatcher {
         let mut debouncer = new_debouncer_opt(cfg, move |res: notify_debouncer_mini::DebounceEventResult| {
             match res {
                 Ok(DebouncedEventBatch::Events(events)) => {
-                    let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
+                    let paths = filter_completed_debounced_paths(events);
+                    if paths.is_empty() {
+                        return;
+                    }
                     let root = root_for_cb.clone();
                     let ig = Arc::clone(&ignore);
                     let ec = Arc::clone(&echo);
                     let bk = Arc::clone(&backend);
+                    let ps = Arc::clone(&pin_states);
+                    let rc = read_cache.clone();
                     rt.spawn(async move {
-                        process_debounced_paths(&root, &paths, &ig, &ec, bk.as_ref()).await;
+                        process_debounced_paths_with_context(
+                            &root,
+                            &paths,
+                            &ig,
+                            &ec,
+                            bk.as_ref(),
+                            &ps,
+                            rc.as_ref(),
+                        )
+                        .await;
                     });
                 }
                 Ok(DebouncedEventBatch::Rescan) => {
@@ -274,17 +486,38 @@ impl SyncRootWatcher {
                         let ig = Arc::clone(&ignore);
                         let ec = Arc::clone(&echo);
                         let bk = Arc::clone(&backend);
+                        let ps = Arc::clone(&pin_states);
+                        let rc = read_cache.clone();
                         let flag = Arc::clone(&rescan_in_flight);
                         rt.spawn(async move {
-                            let scanned = rescan_sync_root_bounded(
-                                &root,
-                                &ig,
-                                &ec,
-                                bk.as_ref(),
+                            let collected = collect_subtree_entries(
+                                root.clone(),
                                 MAX_RESCAN_ENTRIES,
                             )
                             .await;
-                            tracing::debug!(scanned, "SyncRootWatcher bounded rescan finished");
+                            let count = collected.len();
+                            if count >= MAX_RESCAN_ENTRIES {
+                                tracing::warn!(
+                                    sync_root = %root.display(),
+                                    max_entries = MAX_RESCAN_ENTRIES,
+                                    "SyncRootWatcher bounded rescan hit entry cap"
+                                );
+                            }
+                            let paths: Vec<PathBuf> =
+                                collected.into_iter().map(|(p, _)| p).collect();
+                            if !paths.is_empty() {
+                                process_debounced_paths_with_context(
+                                    &root,
+                                    &paths,
+                                    &ig,
+                                    &ec,
+                                    bk.as_ref(),
+                                    &ps,
+                                    rc.as_ref(),
+                                )
+                                .await;
+                            }
+                            tracing::debug!(scanned = count, "SyncRootWatcher bounded rescan finished");
                             flag.store(false, Ordering::Release);
                         });
                     }
@@ -395,6 +628,49 @@ mod tests {
             ),
             None
         );
+        // Unicode / Vietnamese case-insensitive sync root matching.
+        assert_eq!(
+            normalize_sync_root_rel_path(
+                Path::new(r"D:\ĐámMây"),
+                Path::new(r"\\?\d:\đámmây\Tài Liệu\báo cáo.docx")
+            ),
+            Some("Tài Liệu/báo cáo.docx".to_string())
+        );
+    }
+
+    #[test]
+    fn filter_completed_debounced_paths_drops_any_continuous() {
+        let events = vec![
+            DebouncedEvent::new(PathBuf::from("big.iso"), DebouncedEventKind::AnyContinuous),
+            DebouncedEvent::new(PathBuf::from("done.txt"), DebouncedEventKind::Any),
+        ];
+        let kept = filter_completed_debounced_paths(events);
+        assert_eq!(kept, vec![PathBuf::from("done.txt")]);
+    }
+
+    #[tokio::test]
+    async fn watcher_recursively_scans_newly_added_directory_dirs_before_files() {
+        let base = std::env::temp_dir().join(format!("tm-cfapi-dragdir-{}", NodeId::new()));
+        std::fs::create_dir_all(base.join("Photos/2027/Trip")).unwrap();
+        std::fs::write(base.join("Photos/cover.jpg"), b"img1").unwrap();
+        std::fs::write(base.join("Photos/2027/Trip/beach.jpg"), b"img2").unwrap();
+        std::fs::write(base.join("Photos/2027/Trip/ignore.tmp"), b"tmp").unwrap();
+
+        let ignore = IgnoreMatcher::default_trash();
+        let echo = EchoSuppressor::new();
+        let backend = RecordingBackend::default();
+
+        // Simulate same-volume folder drag: OS emits ONLY the top-level "Photos" directory path.
+        process_debounced_paths(&base, &[base.join("Photos")], &ignore, &echo, &backend).await;
+
+        assert_eq!(
+            backend.dirs.lock().unwrap().as_slice(),
+            &["Photos", "Photos/2027", "Photos/2027/Trip"]
+        );
+        let mut dirty = backend.dirty.lock().unwrap().clone();
+        dirty.sort();
+        assert_eq!(dirty, vec!["Photos/2027/Trip/beach.jpg", "Photos/cover.jpg"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

@@ -366,14 +366,18 @@ impl UploadPipeline {
         let vault_settings = self.db.load_vault_settings()?;
         let device_id = local_cfg.device_id;
 
-        let base_version_id = match target_node_id {
-            Some(nid) => self.db.get_node(nid)?.and_then(|n| n.current_version_id),
+        let resolved_target = match target_node_id {
+            Some(nid) => Some(nid),
             None => self
                 .db
                 .list_children(parent_id)?
                 .into_iter()
                 .find(|c| !c.is_dir && c.name.to_lowercase() == name.to_lowercase())
-                .and_then(|n| n.current_version_id),
+                .map(|n| n.node_id),
+        };
+        let base_version_id = match resolved_target {
+            Some(nid) => self.db.get_node(nid)?.and_then(|n| n.current_version_id),
+            None => None,
         };
 
         // 2. Zero-byte instant dedup when live, non-pending-delete extents already exist.
@@ -484,14 +488,15 @@ impl UploadPipeline {
         }
 
         // 4. Small file (< small_file_threshold_bytes): single write straight into active Pack.
-        //    Defer sealing until `upsert_file_version` commits so flush/GC can never race ahead.
+        //    Hold `pin_guard` across `upsert_file_version` so concurrent flushes/seals/GC cannot
+        //    upload or purge the pack before `version_extents` commits.
         if plain_size < vault_settings.small_file_threshold_bytes {
             let packer = Arc::clone(&self.packer);
             let src_path = local_path.to_path_buf();
             let target_bytes = vault_settings.pack_target_bytes;
-            let packed = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (packed, pin_guard) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut src = File::open(&src_path)?;
-                packer.append_object_deferred(plain_size, &mut src, target_bytes, now_ms)
+                packer.append_object_deferred_pinned(plain_size, &mut src, target_bytes, now_ms)
             })
             .await
             .map_err(|e| TmError::Internal(format!("pack append task failed: {e}")))??;
@@ -506,7 +511,7 @@ impl UploadPipeline {
             };
             let lamport = self.db.next_lamport_clock()?;
             let (node, version) = self.db.upsert_file_version(
-                target_node_id,
+                resolved_target,
                 parent_id,
                 name,
                 content_hash,
@@ -529,6 +534,8 @@ impl UploadPipeline {
                 },
                 now_ms,
             )?;
+            // Metadata is now committed; release pack pin before attempting size-threshold seal.
+            drop(pin_guard);
             let _ = self.packer.maybe_seal_active(target_bytes);
             self.db
                 .set_node_sync_state(node.node_id, SyncState::Synced, None)?;
@@ -558,7 +565,7 @@ impl UploadPipeline {
             .ok_or_else(|| TmError::Configuration("primary account channel not configured".into()))?;
 
         let part_size = vault_settings.large_part_size_bytes.max(1);
-        let (checkpoint_node_id, ckpt_kv_key) = match target_node_id {
+        let (checkpoint_node_id, ckpt_kv_key) = match resolved_target {
             Some(nid) => (nid, None),
             None => {
                 let key_input = format!(
@@ -697,7 +704,7 @@ impl UploadPipeline {
 
         let lamport = self.db.next_lamport_clock()?;
         let (node, version) = self.db.upsert_file_version(
-            target_node_id.or(Some(checkpoint_node_id)),
+            resolved_target,
             parent_id,
             name,
             content_hash,
@@ -712,7 +719,7 @@ impl UploadPipeline {
         self.db
             .clear_upload_checkpoints(checkpoint_node_id, &content_hash)?;
         if let Some(kv_key) = ckpt_kv_key {
-            let _ = self.db.set_local_kv(&kv_key, "");
+            let _ = self.db.delete_local_kv(&kv_key);
         }
 
         let sync_extents = self.db.get_version_extents(version.version_id)?;

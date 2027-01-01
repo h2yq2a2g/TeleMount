@@ -7,9 +7,13 @@ use tauri::State;
 use tm_core::{
     DEFAULT_LOCAL_SYNC_IGNORE_PATTERNS, SyncFolderMode, SyncFolderPair, SyncPairId, TmError,
 };
+use tracing::warn;
 
 use crate::dto::{IpcResult, parse_ipc_id, to_ipc_err};
-use crate::state::{AppState, KV_GLOBAL_IGNORE_JSON, ensure_computers_sync_root};
+use crate::state::{
+    AppState, KV_GLOBAL_IGNORE_JSON, ensure_computers_sync_root_with_cf,
+    persist_local_sync_snapshot,
+};
 
 #[tauri::command]
 pub fn list_local_sync_pairs(state: State<'_, Arc<AppState>>) -> IpcResult<Vec<SyncFolderPair>> {
@@ -22,6 +26,7 @@ pub fn list_local_sync_pairs(state: State<'_, Arc<AppState>>) -> IpcResult<Vec<S
         let snap = rt.local_sync.status_snapshot();
         for pair in &mut pairs {
             if let Some(live) = snap.pairs.iter().find(|p| p.pair_id == pair.pair_id) {
+                pair.enabled = live.enabled;
                 pair.last_scan_at = live.last_scan_at;
                 pair.last_error = live.last_error.clone();
             }
@@ -50,12 +55,19 @@ pub fn add_local_sync_pair(
         .map_err(to_ipc_err)?;
 
     let (remote_root_node_id, display) = if remote_display_path.trim().is_empty() {
-        ensure_computers_sync_root(&rt.db, &label).map_err(to_ipc_err)?
+        ensure_computers_sync_root_with_cf(&rt.db, &label, Some(&rt.cf_handle))
+            .map_err(to_ipc_err)?
     } else {
         let norm = remote_display_path.trim().to_string();
         let now_ms = crate::bootstrap::unix_now_ms();
-        let node = crate::adapters::ensure_dir_path_with_ops(&rt.db, &norm, now_ms)
-            .map_err(to_ipc_err)?;
+        let node = crate::adapters::ensure_dir_path_with_ops_and_cf(
+            &rt.db,
+            &norm,
+            now_ms,
+            Some(&rt.cf_handle),
+            false,
+        )
+        .map_err(to_ipc_err)?;
         (node.node_id, norm)
     };
 
@@ -76,6 +88,20 @@ pub fn add_local_sync_pair(
     if let Err(err) = rt.local_sync.add_pair(pair.clone()) {
         let _ = rt.db.delete_local_sync_pair(pair.pair_id);
         return Err(to_ipc_err(err));
+    }
+
+    // Trigger an immediate background initial reconciliation for the newly added pair.
+    if !rt.engine.is_paused() {
+        let rt_bg = Arc::clone(&rt);
+        let pair_id = pair.pair_id;
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = rt_bg.local_sync.reconcile_pair(pair_id).await
+                && !matches!(err, TmError::Paused)
+            {
+                warn!(%pair_id, error = %err, "initial local sync reconcile failed");
+            }
+            persist_local_sync_snapshot(&rt_bg.db, &rt_bg.local_sync.status_snapshot());
+        });
     }
     Ok(pair)
 }
@@ -99,14 +125,30 @@ pub fn update_local_sync_pair(
         .map_err(to_ipc_err)?
         .into_iter()
         .find(|p| p.pair_id == pair.pair_id);
+    let was_disabled = prev.as_ref().is_some_and(|p| !p.enabled);
+
     let _ = rt.local_sync.remove_pair(pair.pair_id);
     if let Err(err) = rt.local_sync.add_pair(pair.clone()) {
         if let Some(old_pair) = prev {
-            let _ = rt.local_sync.add_pair(old_pair);
+            let _ = rt.local_sync.register_persisted_pair(old_pair);
         }
         return Err(to_ipc_err(err));
     }
     rt.db.upsert_local_sync_pair(&pair).map_err(to_ipc_err)?;
+
+    // When re-enabling a previously disabled pair (`false -> true`), immediately reconcile in background.
+    if was_disabled && pair.enabled && !rt.engine.is_paused() {
+        let rt_bg = Arc::clone(&rt);
+        let pair_id = pair.pair_id;
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = rt_bg.local_sync.reconcile_pair(pair_id).await
+                && !matches!(err, TmError::Paused)
+            {
+                warn!(%pair_id, error = %err, "re-enabled local sync reconcile failed");
+            }
+            persist_local_sync_snapshot(&rt_bg.db, &rt_bg.local_sync.status_snapshot());
+        });
+    }
     Ok(pair)
 }
 
@@ -132,7 +174,9 @@ pub async fn trigger_local_sync_pair(
     let rt = state
         .active_runtime()
         .ok_or_else(|| to_ipc_err(TmError::AuthRequired("vault is not initialized yet".into())))?;
-    let _ = rt.local_sync.reconcile_pair(pid).await.map_err(to_ipc_err)?;
+    let res = rt.local_sync.reconcile_pair(pid).await;
+    persist_local_sync_snapshot(&rt.db, &rt.local_sync.status_snapshot());
+    let _ = res.map_err(to_ipc_err)?;
     Ok(())
 }
 

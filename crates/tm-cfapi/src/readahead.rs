@@ -417,7 +417,7 @@ pub struct ReadAheadCache {
     next_prefetch_id: Arc<AtomicU64>,
     coalesced_waits: Arc<AtomicU64>,
     prefetch_requests: Arc<AtomicU64>,
-    prefetch_bytes: u64,
+    prefetch_bytes: Arc<AtomicU64>,
     prefetch_sem: Arc<Semaphore>,
 }
 
@@ -441,8 +441,27 @@ impl ReadAheadCache {
             next_prefetch_id: Arc::new(AtomicU64::new(1)),
             coalesced_waits: Arc::new(AtomicU64::new(0)),
             prefetch_requests: Arc::new(AtomicU64::new(0)),
-            prefetch_bytes,
+            prefetch_bytes: Arc::new(AtomicU64::new(prefetch_bytes)),
             prefetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PREFETCHES)),
+        }
+    }
+
+    /// Returns the currently configured asynchronous read-ahead prefetch window in bytes.
+    pub fn prefetch_bytes(&self) -> u64 {
+        self.prefetch_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Updates the asynchronous read-ahead prefetch window dynamically without restarting.
+    pub fn set_prefetch_bytes(&self, bytes: u64) {
+        self.prefetch_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Updates the read-ahead window (and grows RAM cache capacity if needed so the full window fits).
+    pub fn set_read_ahead_bytes(&self, bytes: usize) {
+        self.prefetch_bytes.store(bytes as u64, Ordering::Relaxed);
+        let mut cache = self.cache.lock().expect("cache lock poisoned");
+        if bytes > cache.max_bytes {
+            cache.max_bytes = bytes;
         }
     }
 
@@ -698,9 +717,9 @@ impl ReadAheadCache {
             out.extend_from_slice(&chunk);
         }
 
-        // Phase 4: trigger bounded async prefetch of the next `prefetch_bytes` (default 2 MiB).
+        // Phase 4: trigger bounded async prefetch of the next `prefetch_bytes`.
         let aligned_end = aligned_start.saturating_add(aligned_len);
-        if allow_prefetch && self.prefetch_bytes > 0 && aligned_end < file_size {
+        if allow_prefetch && self.prefetch_bytes() > 0 && aligned_end < file_size {
             self.spawn_prefetch(node_id, aligned_end, file_size);
         }
 
@@ -708,7 +727,11 @@ impl ReadAheadCache {
     }
 
     fn spawn_prefetch(&self, node_id: NodeId, start: u64, file_size: u64) {
-        let len = self.prefetch_bytes.min(file_size.saturating_sub(start));
+        let pf_window = self.prefetch_bytes();
+        if pf_window == 0 {
+            return;
+        }
+        let len = pf_window.min(file_size.saturating_sub(start));
         let (pf_start, pf_len) = align_range_to_blocks(start, len, file_size);
         if pf_len == 0 {
             return;
@@ -1058,5 +1081,36 @@ mod tests {
         assert_eq!(err.error_code(), "cancelled");
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn dynamic_set_read_ahead_bytes_updates_prefetch_window_immediately() {
+        let data: Vec<u8> = (0..(BLOCK_SIZE * 6) as usize).map(|i| (i % 251) as u8).collect();
+        let backend = Arc::new(CountingBackend {
+            data,
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        });
+        let cache = ReadAheadCache::with_limits(backend.clone(), (BLOCK_SIZE * 2) as usize, 0);
+        assert_eq!(cache.prefetch_bytes(), 0);
+        let id = NodeId::new();
+        let _ = cache
+            .read_range(id, 0, BLOCK_SIZE, BLOCK_SIZE * 6, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(cache.stats().prefetch_requests, 0);
+
+        // Increase read-ahead dynamically beyond initial max_bytes -> grows capacity and prefetches.
+        cache.set_read_ahead_bytes((BLOCK_SIZE * 4) as usize);
+        assert_eq!(cache.prefetch_bytes(), BLOCK_SIZE * 4);
+        assert!(cache.stats().max_bytes >= (BLOCK_SIZE * 4) as usize);
+
+        let _ = cache
+            .read_range(id, BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE * 6, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cache.stats().prefetch_requests >= 1);
     }
 }
