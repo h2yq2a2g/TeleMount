@@ -1,0 +1,15 @@
+[package]
+name = "tm-core"
+description = "Core domain models, TM2B constants, typed UUIDv7 IDs, sync/localsync types, IgnoreMatcher, and Tauri IPC DTOs for TeleMount v2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+globset.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

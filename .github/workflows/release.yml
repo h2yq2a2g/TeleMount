@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Windows NSIS Installer (Tauri v2)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Verify tag matches workspace version
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:TAG.TrimStart('v')
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch "version\s*=\s*`"$ver`"") { throw "Cargo.toml version does not match tag $env:TAG" }
+          $tauriConf = Get-Content crates/tm-app/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($tauriConf.version -ne $ver) { throw "tauri.conf.json version ($($tauriConf.version)) does not match tag $env:TAG" }
+          $uiPkg = Get-Content ui/package.json -Raw | ConvertFrom-Json
+          if ($uiPkg.version -ne $ver) { throw "ui/package.json version ($($uiPkg.version)) does not match tag $env:TAG" }
+
+      - name: Install UI dependencies & run checks
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run check
+          npm --prefix ui run build
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build Tauri v2 NSIS installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Skip rebuilding ui/dist because the previous step already checked and built it.
+          $overridePath = Join-Path $env:RUNNER_TEMP "tauri-ci-override.json"
+          [System.IO.File]::WriteAllText($overridePath, '{"build":{"beforeBuildCommand":""}}', (New-Object System.Text.UTF8Encoding($false)))
+          npx --yes @tauri-apps/cli@2.13.1 build --config crates/tm-app/tauri.conf.json --config $overridePath --bundles nsis
+
+      - name: Package release assets & SHA-256 checksums
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Get-ChildItem "target/release/bundle/nsis" -File | Where-Object { $_.Extension -in ".exe", ".sig" } | Copy-Item -Destination release-assets
+          $sigFile = Get-ChildItem release-assets -Filter "*.exe.sig" | Select-Object -First 1
+          if (-not $sigFile -and $env:HAS_SIGNING_KEY -eq "true") {
+            throw "TAURI_SIGNING_PRIVATE_KEY is configured but no *.exe.sig artifact was produced."
+          }
+          if ($sigFile) {
+            $sig = (Get-Content $sigFile.FullName -Raw).Trim()
+            $installerName = [System.IO.Path]::GetFileNameWithoutExtension($sigFile.Name)
+            $latest = @{
+              version = $env:TAG.TrimStart('v')
+              notes = "TeleMount $($env:TAG)"
+              pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              platforms = @{
+                "windows-x86_64" = @{
+                  signature = $sig
+                  url = "https://github.com/${{ github.repository }}/releases/download/$($env:TAG)/$installerName"
+                }
+              }
+            } | ConvertTo-Json -Depth 5
+            [System.IO.File]::WriteAllText((Resolve-Path release-assets).Path + "\latest.json", $latest, (New-Object System.Text.UTF8Encoding($false)))
+          }
+          $lines = Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Resolve-Path release-assets).Path + "\SHA256SUMS.txt", $lines, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $assets = Get-ChildItem release-assets -File | Select-Object -ExpandProperty FullName
+          $ErrorActionPreference = "Continue"
+          gh release view $env:TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            gh release upload $env:TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+            gh release edit $env:TAG --draft=false --latest
+          } else {
+            gh release create $env:TAG @assets --target $env:GITHUB_SHA --title "TeleMount $($env:TAG)" --generate-notes --draft=false --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }

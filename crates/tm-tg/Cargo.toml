@@ -1,0 +1,22 @@
+[package]
+name = "tm-tg"
+description = "grammers v0.12 MTProto transport, auth (QR/Phone/2FA), parallel DC pool, proxy, and rate limiting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tm-core.workspace = true
+bytes.workspace = true
+critical-section.workspace = true
+futures.workspace = true
+grammers-client.workspace = true
+grammers-crypto.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

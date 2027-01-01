@@ -1,0 +1,454 @@
+//! Debounced Sync Root filesystem watcher (`notify` + `notify-debouncer-mini`, 500 ms default).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use notify::RecursiveMode;
+use notify_debouncer_mini::{Config as DebounceConfig, DebouncedEventBatch, Debouncer, new_debouncer_opt};
+use tm_core::{DEFAULT_CFAPI_DEBOUNCE_MS, IgnoreMatcher, Result, TmError};
+use tokio::runtime::Handle;
+
+use crate::echo::EchoSuppressor;
+use crate::identity::unix_ms_from_system_time;
+use crate::port::CfBackendPort;
+
+/// Extracts a slash-normalized relative path inside `sync_root`, returning `None` if outside or equal to root.
+pub fn normalize_sync_root_rel_path(sync_root: &Path, abs_path: &Path) -> Option<String> {
+    let root_norm = sync_root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .trim_end_matches('/')
+        .to_string();
+    let abs_norm = abs_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .trim_end_matches('/')
+        .to_string();
+
+    if abs_norm.len() <= root_norm.len() {
+        return None;
+    }
+    let prefix_ok = abs_norm
+        .as_bytes()
+        .get(..root_norm.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(root_norm.as_bytes()));
+    if !prefix_ok {
+        return None;
+    }
+    let rest = &abs_norm[root_norm.len()..];
+    let stripped = rest.strip_prefix('/')?;
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// Checks whether `path` is already an `InSync` Cloud Filter placeholder (so hydration touches
+/// never bounce back as dirty uploads).
+#[cfg(windows)]
+pub fn is_in_sync_placeholder(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::CloudFilters::{
+        CF_PLACEHOLDER_STATE_IN_SYNC, CfGetPlaceholderStateFromAttributeTag,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx,
+        OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+    }) else {
+        return false;
+    };
+
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok {
+        return false;
+    }
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) };
+    state.contains(CF_PLACEHOLDER_STATE_IN_SYNC)
+}
+
+#[cfg(not(windows))]
+pub fn is_in_sync_placeholder(_path: &Path) -> bool {
+    false
+}
+
+/// Processes a batch of debounced paths, filtering ignore globs, echo-suppressed paths, and
+/// already-synced placeholders before forwarding changes to `backend`.
+pub async fn process_debounced_paths(
+    sync_root: &Path,
+    paths: &[PathBuf],
+    ignore: &IgnoreMatcher,
+    echo: &EchoSuppressor,
+    backend: &dyn CfBackendPort,
+) {
+    let mut seen = HashSet::new();
+    for abs in paths {
+        let Some(rel) = normalize_sync_root_rel_path(sync_root, abs) else {
+            continue;
+        };
+        let key = rel.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if ignore.is_ignored_str(&rel) || echo.is_suppressed(&rel) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(abs) else {
+            // Deletions of Cloud Filter placeholders are delivered authoritatively via NOTIFY_DELETE.
+            continue;
+        };
+        if is_in_sync_placeholder(abs) {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Err(err) = backend.on_local_mkdir(&rel).await {
+                tracing::warn!(rel_path = %rel, error = %err, "on_local_mkdir failed");
+            }
+        } else if meta.is_file() {
+            let mtime_ms = meta
+                .modified()
+                .map(unix_ms_from_system_time)
+                .unwrap_or(0);
+            if let Err(err) = backend.on_local_dirty(&rel, meta.len(), mtime_ms).await {
+                tracing::warn!(rel_path = %rel, error = %err, "on_local_dirty failed");
+            }
+        }
+    }
+}
+
+/// Maximum number of filesystem entries examined during a single bounded rescan after watcher overflow.
+pub const MAX_RESCAN_ENTRIES: usize = 10_000;
+
+/// Walks `sync_root` up to `max_entries` paths and processes non-ignored, non-echo-suppressed entries.
+///
+/// Used when `ReadDirectoryChangesW` overflows and emits `DebouncedEventBatch::Rescan`.
+pub async fn rescan_sync_root_bounded(
+    sync_root: &Path,
+    ignore: &IgnoreMatcher,
+    echo: &EchoSuppressor,
+    backend: &dyn CfBackendPort,
+    max_entries: usize,
+) -> usize {
+    let root = sync_root.to_path_buf();
+    let collected = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            if out.len() >= max_entries {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if out.len() >= max_entries {
+                    break;
+                }
+                let path = entry.path();
+                if let Ok(ft) = entry.file_type()
+                    && ft.is_dir()
+                {
+                    stack.push(path.clone());
+                }
+                out.push(path);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+
+    let count = collected.len();
+    if count >= max_entries {
+        tracing::warn!(
+            sync_root = %sync_root.display(),
+            max_entries,
+            "SyncRootWatcher bounded rescan hit entry cap"
+        );
+    }
+    if !collected.is_empty() {
+        process_debounced_paths(sync_root, &collected, ignore, echo, backend).await;
+    }
+    count
+}
+
+/// Watches the Sync Root recursively for local file creations and edits (500 ms debounce).
+pub struct SyncRootWatcher {
+    debouncer: Option<Debouncer<notify::RecommendedWatcher>>,
+    sync_root: PathBuf,
+}
+
+impl SyncRootWatcher {
+    /// Starts watching `sync_root` with `debounce_ms` (default 500 ms) and bounded overflow rescan.
+    pub fn start(
+        sync_root: PathBuf,
+        debounce_ms: Option<u64>,
+        ignore: Arc<IgnoreMatcher>,
+        echo: Arc<EchoSuppressor>,
+        backend: Arc<dyn CfBackendPort>,
+        rt: Handle,
+    ) -> Result<Self> {
+        Self::start_with_rescan(sync_root, debounce_ms, ignore, echo, backend, rt, None)
+    }
+
+    /// Starts watching `sync_root` with an optional extra callback invoked on `DebouncedEventBatch::Rescan`.
+    pub fn start_with_rescan(
+        sync_root: PathBuf,
+        debounce_ms: Option<u64>,
+        ignore: Arc<IgnoreMatcher>,
+        echo: Arc<EchoSuppressor>,
+        backend: Arc<dyn CfBackendPort>,
+        rt: Handle,
+        on_rescan: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+    ) -> Result<Self> {
+        let timeout = Duration::from_millis(debounce_ms.unwrap_or(DEFAULT_CFAPI_DEBOUNCE_MS));
+        let root_for_cb = sync_root.clone();
+        let rescan_in_flight = Arc::new(AtomicBool::new(false));
+
+        let cfg = DebounceConfig::default()
+            .with_timeout(timeout)
+            .with_batch_mode(true);
+        let mut debouncer = new_debouncer_opt(cfg, move |res: notify_debouncer_mini::DebounceEventResult| {
+            match res {
+                Ok(DebouncedEventBatch::Events(events)) => {
+                    let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
+                    let root = root_for_cb.clone();
+                    let ig = Arc::clone(&ignore);
+                    let ec = Arc::clone(&echo);
+                    let bk = Arc::clone(&backend);
+                    rt.spawn(async move {
+                        process_debounced_paths(&root, &paths, &ig, &ec, bk.as_ref()).await;
+                    });
+                }
+                Ok(DebouncedEventBatch::Rescan) => {
+                    if let Some(cb) = &on_rescan {
+                        cb();
+                    }
+                    if rescan_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        tracing::info!(
+                            sync_root = %root_for_cb.display(),
+                            "SyncRootWatcher received rescan notification; running bounded rescan"
+                        );
+                        let root = root_for_cb.clone();
+                        let ig = Arc::clone(&ignore);
+                        let ec = Arc::clone(&echo);
+                        let bk = Arc::clone(&backend);
+                        let flag = Arc::clone(&rescan_in_flight);
+                        rt.spawn(async move {
+                            let scanned = rescan_sync_root_bounded(
+                                &root,
+                                &ig,
+                                &ec,
+                                bk.as_ref(),
+                                MAX_RESCAN_ENTRIES,
+                            )
+                            .await;
+                            tracing::debug!(scanned, "SyncRootWatcher bounded rescan finished");
+                            flag.store(false, Ordering::Release);
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "SyncRootWatcher error");
+                }
+            }
+        })
+        .map_err(|e| TmError::SyncRoot(format!("failed to create Sync Root watcher: {e}")))?;
+
+        debouncer
+            .watcher()
+            .watch(&sync_root, RecursiveMode::Recursive)
+            .map_err(|e| {
+                TmError::SyncRoot(format!(
+                    "failed to watch Sync Root '{}': {e}",
+                    sync_root.display()
+                ))
+            })?;
+
+        Ok(Self {
+            debouncer: Some(debouncer),
+            sync_root,
+        })
+    }
+
+    /// Stops watching immediately.
+    pub fn stop(&mut self) {
+        if let Some(mut deb) = self.debouncer.take() {
+            let _ = deb.watcher().unwatch(&self.sync_root);
+        }
+    }
+}
+
+impl Drop for SyncRootWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::port::{BoxFuture, DehydrationCandidate, RemoteNodeEntry};
+    use std::sync::Mutex;
+    use tm_core::NodeId;
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        dirty: Mutex<Vec<String>>,
+        dirs: Mutex<Vec<String>>,
+    }
+
+    impl CfBackendPort for RecordingBackend {
+        fn fetch_range(&self, _id: NodeId, _o: u64, _l: u64) -> BoxFuture<Result<Vec<u8>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_children(&self, _p: Option<NodeId>) -> BoxFuture<Result<Vec<RemoteNodeEntry>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn stat_by_path(&self, _r: &str) -> BoxFuture<Result<Option<RemoteNodeEntry>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn on_local_dirty(&self, r: &str, _s: u64, _m: i64) -> BoxFuture<Result<()>> {
+            self.dirty.lock().unwrap().push(r.to_string());
+            Box::pin(async { Ok(()) })
+        }
+        fn on_local_mkdir(&self, r: &str) -> BoxFuture<Result<()>> {
+            self.dirs.lock().unwrap().push(r.to_string());
+            Box::pin(async { Ok(()) })
+        }
+        fn on_local_rename(&self, _o: &str, _n: &str) -> BoxFuture<Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn on_local_delete(&self, _r: &str, _d: bool) -> BoxFuture<Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn on_pin_state_changed(&self, _id: NodeId, _p: bool) -> BoxFuture<Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn record_access(&self, _id: NodeId, _b: u64) -> BoxFuture<Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn lru_dehydration_candidates(&self) -> BoxFuture<Result<Vec<DehydrationCandidate>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn normalize_rel_path_handles_windows_prefixes_and_case() {
+        assert_eq!(
+            normalize_sync_root_rel_path(
+                Path::new(r"D:\TeleMount"),
+                Path::new(r"\\?\d:\telemount\docs\a.pdf")
+            ),
+            Some("docs/a.pdf".to_string())
+        );
+        assert_eq!(
+            normalize_sync_root_rel_path(Path::new(r"D:\TeleMount"), Path::new(r"D:\TeleMount")),
+            None
+        );
+        assert_eq!(
+            normalize_sync_root_rel_path(
+                Path::new(r"D:\TeleMount"),
+                Path::new(r"D:\TeleMountData\telemount.db")
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_filters_ignored_and_echo_suppressed_paths() {
+        let base = std::env::temp_dir().join(format!("tm-cfapi-watch-{}", NodeId::new()));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let good = base.join("good.txt");
+        let tmp = base.join("draft.tmp");
+        let echoed = base.join("remote.txt");
+        std::fs::write(&good, b"hello").unwrap();
+        std::fs::write(&tmp, b"temp").unwrap();
+        std::fs::write(&echoed, b"cloud").unwrap();
+
+        let ignore = IgnoreMatcher::default_trash();
+        let echo = EchoSuppressor::new();
+        let _guard = echo.suppress("remote.txt", Duration::from_secs(5));
+        let backend = RecordingBackend::default();
+
+        process_debounced_paths(
+            &base,
+            &[good, tmp, echoed, base.join("sub")],
+            &ignore,
+            &echo,
+            &backend,
+        )
+        .await;
+
+        assert_eq!(backend.dirty.lock().unwrap().as_slice(), &["good.txt"]);
+        assert_eq!(backend.dirs.lock().unwrap().as_slice(), &["sub"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bounded_rescan_discovers_nested_files_and_respects_cap() {
+        let base = std::env::temp_dir().join(format!("tm-cfapi-rescan-{}", NodeId::new()));
+        std::fs::create_dir_all(base.join("a/b")).unwrap();
+        std::fs::write(base.join("root.txt"), b"1").unwrap();
+        std::fs::write(base.join("a/b/nested.txt"), b"2").unwrap();
+        std::fs::write(base.join("ignored.tmp"), b"3").unwrap();
+
+        let ignore = IgnoreMatcher::default_trash();
+        let echo = EchoSuppressor::new();
+        let backend = RecordingBackend::default();
+
+        let count = rescan_sync_root_bounded(&base, &ignore, &echo, &backend, 100).await;
+        assert!(count >= 4);
+        let mut dirty = backend.dirty.lock().unwrap().clone();
+        dirty.sort();
+        assert_eq!(dirty, vec!["a/b/nested.txt", "root.txt"]);
+
+        let capped_backend = RecordingBackend::default();
+        let capped = rescan_sync_root_bounded(&base, &ignore, &echo, &capped_backend, 2).await;
+        assert_eq!(capped, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

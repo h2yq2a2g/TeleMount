@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  check-ui:
+    name: Svelte 5 UI Check & Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+      - name: Type-check Svelte 5 UI
+        run: npm --prefix ui run check
+      - name: Build production UI bundle
+        run: npm --prefix ui run build
+
+  test-windows:
+    name: Windows Cargo Test, Clippy & Release Build
+    needs: check-ui
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build UI dist for tauri-build
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify release executable compiles with embedded UI
+        run: cargo build --release -p tm-app --features custom-protocol

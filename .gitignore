@@ -1,0 +1,44 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+ui/node_modules/
+ui/dist/
+ui/.vite/
+*.tsbuildinfo
+
+# Tauri generated schemas
+crates/tm-app/gen/
+
+# Runtime data, mounts, packs & SQLite WAL artifacts
+/data/
+/mnt/
+packs/
+bootstrap.json
+*.db
+*.db-wal
+*.db-shm
+*.tm2db
+*.log
+
+# Installers & release outputs
+/dist/
+release-assets/
+*.msi
+*.exe
+*.sig
+*.key
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

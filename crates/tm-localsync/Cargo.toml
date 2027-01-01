@@ -1,0 +1,13 @@
+[package]
+name = "tm-localsync"
+description = "Event-driven local folder sync (ReadDirectoryChangesW via notify) for 1-way backup and 2-way sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tm-core.workspace = true
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+tokio.workspace = true
+tracing.workspace = true
